@@ -407,7 +407,8 @@ def build_drug_cohort(
                     & (
                         (
                             (baseline["index_date"] > baseline["measurement_datetime"])
-                            & (baseline["value_as_number"] >= 3 * LAB_ULN["ast"])
+                            # & (baseline["value_as_number"] >= 3 * LAB_ULN["ast"])
+                            & (baseline["value_as_number"] > LAB_ULN["ast"])
                         )
                         | (
                             ~baseline["unit_name"]
@@ -430,7 +431,8 @@ def build_drug_cohort(
                     & (
                         (
                             (baseline["index_date"] > baseline["measurement_datetime"])
-                            & (baseline["value_as_number"] >= 3 * LAB_ULN["alt"])
+                            # & (baseline["value_as_number"] >= 3 * LAB_ULN["alt"])
+                            & (baseline["value_as_number"] > LAB_ULN["alt"])
                         )
                         | (
                             ~baseline["unit_name"]
@@ -454,7 +456,8 @@ def build_drug_cohort(
                     & (
                         (
                             (baseline["index_date"] > baseline["measurement_datetime"])
-                            & (baseline["value_as_number"] >= 2 * LAB_ULN["bilirubin"])
+                            # & (baseline["value_as_number"] >= 2 * LAB_ULN["bilirubin"])
+                            & (baseline["value_as_number"] > LAB_ULN["bilirubin"])
                         )
                         | (
                             ~baseline["unit_name"]

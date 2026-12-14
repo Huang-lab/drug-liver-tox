@@ -69,7 +69,15 @@ def run_baseline_model(
 
     try:
         model = sm.Logit(y_train, X_train).fit(disp=False)
-    except (ValueError, np.linalg.LinAlgError):
+    except ValueError as verr:
+        print(f"Model fitting failed due to value error: {verr}")
+        return {
+            "auc": float("nan"),
+            "average_precision": float("nan"),
+            "model": None,
+        }
+    except np.linalg.LinAlgError as linalg_err:
+        print(f"Model fitting failed due to linear algebra error: {linalg_err}")
         return {
             "auc": float("nan"),
             "average_precision": float("nan"),

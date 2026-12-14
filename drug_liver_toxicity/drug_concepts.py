@@ -20,6 +20,15 @@ def _drug_sql_template(
     if not drug_pattern:
         raise ValueError("drug_name must be a non-empty string.")
 
+    if drug_pattern.lower() == "amoxicillin-clavulanate":
+        # Special case for amoxicillin-clavulanate, which is often written with a hyphen
+        return _two_part_drug_sql_template(
+            concept_table_name=concept_table_name,
+            concept_ancestor_table_name=concept_ancestor_table_name,
+            drug1_pattern="amoxicillin",
+            drug2_pattern="clavulanate",
+        )
+
     return f"""
         SELECT DISTINCT cd.concept_name, cd.concept_id, cd.concept_class_id
         FROM {concept_table_name} c
@@ -32,6 +41,45 @@ def _drug_sql_template(
           AND c.vocabulary_id = 'RxNorm'
           AND c.concept_class_id = 'Ingredient'
           AND c.standard_concept = 'S'
+    """
+
+
+def _two_part_drug_sql_template(
+    *,
+    concept_table_name: str,
+    concept_ancestor_table_name: str,
+    drug1_pattern: str,
+    drug2_pattern: str,
+) -> str:
+    """Return the SQL used to resolve concept IDs for a two-ingredient drug.
+
+    Combination drugs such as amoxicillin-clavulanate have two active
+    ingredients. Rather than matching a single ingredient, this resolves the
+    drug concepts that descend from *both* ingredients by intersecting the
+    descendant concepts of each ingredient's ancestor-graph traversal.
+    """
+    drug1 = drug1_pattern.strip()
+    drug2 = drug2_pattern.strip()
+    if not drug1 or not drug2:
+        raise ValueError("drug1_pattern and drug2_pattern must be non-empty strings.")
+
+    def _descendants_sql(drug_pattern: str) -> str:
+        return f"""
+        SELECT cd.concept_name, cd.concept_id, cd.concept_class_id
+        FROM {concept_table_name} c
+        JOIN {concept_ancestor_table_name} ca
+          ON c.concept_id = ca.ancestor_concept_id
+        JOIN {concept_table_name} cd
+          ON ca.descendant_concept_id = cd.concept_id
+        WHERE LOWER(c.concept_name) LIKE '%{drug_pattern.lower()}%'
+          AND c.domain_id = 'Drug'
+          AND c.vocabulary_id = 'RxNorm'
+          AND c.concept_class_id = 'Ingredient'
+          AND c.standard_concept = 'S'"""
+
+    return f"""{_descendants_sql(drug1)}
+        INTERSECT DISTINCT
+{_descendants_sql(drug2)}
     """
 
 

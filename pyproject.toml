@@ -13,7 +13,8 @@ dependencies = [
     "numpy",
     "statsmodels",
     "scikit-learn",
+    "pyarrow",
 ]
 
 [tool.setuptools]
-packages = ["drug_liver_toxicity"]
+packages = ["drug_liver_toxicity", "drug_liver_toxicity.proteomics"]

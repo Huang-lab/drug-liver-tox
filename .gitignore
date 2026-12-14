@@ -213,3 +213,4 @@ dag*.dot
 /results/tmp/
 
 venv_lt/
+data/
