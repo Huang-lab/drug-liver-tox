@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 import pandas as pd
 
+import pandas as pd
+
 # Default concept filters to restrict lookups by OMOP domain and common
 # vocabulary/standard-concept constraints. These defaults reduce ambiguous
 # string matches; they are intentionally conservative but remain overrideable
