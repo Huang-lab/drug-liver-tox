@@ -12,6 +12,7 @@
 /data/*
 !/data/README.md
 !/data/.gitkeep
+!/data/panel_*.tsv
 *.vcf
 *.vcf.gz
 *.bam
@@ -213,4 +214,3 @@ dag*.dot
 /results/tmp/
 
 venv_lt/
-data/
