@@ -10,6 +10,7 @@ from .io import load_batch_parquet, load_manifest, load_npx_normalized
 from .matrix import (
     assert_unique_participants,
     build_wide_matrix,
+    collapse_duplicate_measurements,
     extract_sample_metadata,
     link_to_cohort,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "load_npx_normalized",
     "assert_unique_participants",
     "build_wide_matrix",
+    "collapse_duplicate_measurements",
     "extract_sample_metadata",
     "link_to_cohort",
     "QCResult",

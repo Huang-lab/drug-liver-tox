@@ -129,6 +129,98 @@ def test_assert_unique_participants_raises_on_split_plate():
         raise AssertionError("expected ValueError for split-plate ResearchID")
 
 
+def test_assert_unique_participants_allows_multiple_analysis_refs():
+    # DataAnalysisRefID is finer than the sample (assays split across analysis
+    # blocks), so a single sample legitimately spans >1 ref -> must NOT raise.
+    df = _long_df()
+    df.loc[df["ResearchID"] == "R1", "DataAnalysisRefID"] = ["D1", "D2", "D1", "D2"]
+    pmatrix.assert_unique_participants(df)  # should not raise
+
+
+def test_extract_sample_metadata_collapses_analysis_refs():
+    df = _long_df()
+    df.loc[df["ResearchID"] == "R1", "DataAnalysisRefID"] = ["D2", "D1", "D2", "D1"]
+    meta = pmatrix.extract_sample_metadata(df)
+    assert (meta["ResearchID"] == "R1").sum() == 1  # one row per sample
+    r1 = meta.loc[meta["ResearchID"] == "R1", "DataAnalysisRefID"].iloc[0]
+    assert r1 == "D1,D2"  # sorted, comma-joined unique refs
+
+
+def _triplicated_df():
+    """_long_df with (R1, A1) re-analyzed 3x: same plate/well, different ref/NPX."""
+    base = _long_df()
+    extra = base[(base["ResearchID"] == "R1") & (base["Assay"] == "A1")]
+    r2 = extra.copy()
+    r2["DataAnalysisRefID"] = "D2"
+    r2["NPX"] = 3.0
+    r3 = extra.copy()
+    r3["DataAnalysisRefID"] = "D3"
+    r3["NPX"] = 5.0
+    return pd.concat([base, r2, r3], ignore_index=True)
+
+
+def test_collapse_duplicate_measurements_noop_when_unique():
+    df = _long_df()
+    out, stats = pmatrix.collapse_duplicate_measurements(df)
+    assert stats["duplicate_groups"] == 0
+    assert stats["duplicate_rows"] == 0
+    assert len(out) == len(df)
+
+
+def test_collapse_duplicate_measurements_mean():
+    df = _triplicated_df()
+    out, stats = pmatrix.collapse_duplicate_measurements(df, policy="mean")
+    assert stats["duplicate_groups"] == 1
+    assert stats["duplicate_rows"] == 3
+    assert len(out) == len(df) - 2  # 3 rows -> 1
+    row = out[(out["ResearchID"] == "R1") & (out["Assay"] == "A1")]
+    assert len(row) == 1
+    assert row["NPX"].iloc[0] == 3.0  # mean of 1, 3, 5
+    assert row["DataAnalysisRefID"].iloc[0] == "D1,D2,D3"  # provenance preserved
+
+
+def test_collapse_duplicate_measurements_prefer_latest_ref():
+    df = _triplicated_df()
+    out, stats = pmatrix.collapse_duplicate_measurements(
+        df, policy="prefer_latest_ref"
+    )
+    assert stats["duplicate_groups"] == 1
+    row = out[(out["ResearchID"] == "R1") & (out["Assay"] == "A1")]
+    assert len(row) == 1
+    assert row["NPX"].iloc[0] == 5.0  # kept the highest-ranked ref D3
+    assert row["DataAnalysisRefID"].iloc[0] == "D3"
+
+
+def test_collapse_prefer_latest_ref_requires_ref_column():
+    df = _triplicated_df().drop(columns="DataAnalysisRefID")
+    try:
+        pmatrix.collapse_duplicate_measurements(df, policy="prefer_latest_ref")
+    except ValueError as err:
+        assert "DataAnalysisRefID" in str(err)
+    else:
+        raise AssertionError("expected ValueError without DataAnalysisRefID")
+
+
+def test_collapse_unknown_policy_raises():
+    try:
+        pmatrix.collapse_duplicate_measurements(_triplicated_df(), policy="nope")
+    except ValueError as err:
+        assert "unknown collapse policy" in str(err)
+    else:
+        raise AssertionError("expected ValueError for unknown policy")
+
+
+def test_build_wide_matrix_collapses_and_warns():
+    import warnings
+
+    df = _triplicated_df()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wide = pmatrix.build_wide_matrix(df)
+    assert wide.loc["R1", "A1"] == 3.0  # mean of 1, 3, 5
+    assert any("duplicate (ResearchID, Assay)" in str(w.message) for w in caught)
+
+
 def test_handle_missing_median_fill():
     df, _ = pqc.apply_sample_qc(_long_df())
     df, _ = pqc.apply_assay_qc(df)
