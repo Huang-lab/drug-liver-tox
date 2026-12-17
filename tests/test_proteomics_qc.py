@@ -7,10 +7,10 @@ import pandas as pd
 # Ensure repo root is on sys.path for imports when running pytest from tests/
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from drug_liver_toxicity.proteomics import config as pconfig  # noqa: E402
-from drug_liver_toxicity.proteomics import io as pio  # noqa: E402
-from drug_liver_toxicity.proteomics import matrix as pmatrix  # noqa: E402
-from drug_liver_toxicity.proteomics import qc as pqc  # noqa: E402
+from drug_liver_toxicity.proteomics import config as pconfig
+from drug_liver_toxicity.proteomics import io as pio
+from drug_liver_toxicity.proteomics import matrix as pmatrix
+from drug_liver_toxicity.proteomics import qc as pqc
 
 NA = np.nan
 
@@ -102,7 +102,7 @@ def test_detection_rate_and_filter():
     assert rate["A1"] == 1.0
     assert rate["A2"] == 0.75
     assert rate["A3"] == 0.25
-    filtered, kept, stats = pqc.detection_filter(df)
+    _filtered, kept, stats = pqc.detection_filter(df)
     assert set(kept) == {"A1", "A2"}  # A3 at 0.25 < 0.50 dropped
     assert stats["assays_after_detection_filter"] == 2
 
@@ -188,3 +188,241 @@ def test_load_npx_normalized_from_path(tmp_path):
     )
     assert list(loaded.columns) == ["ResearchID", "Assay", "NPX"]
     assert len(loaded) == len(long_df)
+
+
+def test_below_lod_half_min_on_log2_npx_including_negative_values():
+    """NPX is log2-scaled, so half of linear min is min_npx - 1.0 (even when min_npx < 0)."""
+    rows = []
+    # Detected values on A2 are [-2.0, 0.0, 2.0] -> min=-2.0, log2 half-min = -3.0, whereas median=0.0
+    detected_a2 = {"R1": -2.0, "R2": 0.0, "R3": 2.0}
+    for rid in ["R1", "R2", "R3", "R4", "R5"]:
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A1",
+                "NPX": 1.0,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+                "BelowLOD": False,
+            }
+        )
+        is_blod = rid in {"R4", "R5"}
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A2",
+                "NPX": NA if is_blod else detected_a2[rid],
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+                "BelowLOD": is_blod,
+            }
+        )
+    cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD"),
+        below_lod_method="half_min",
+    )
+    res = pqc.run_qc(pd.DataFrame(rows), cfg)
+    assert res.wide.loc["R4", "A2"] == -3.0
+    assert res.wide.loc["R4", "A2"] < detected_a2["R1"]
+
+
+def test_below_lod_sqrt2_on_log2_npx_including_negative_lod():
+    """In log2 NPX units, LOD / sqrt(2) on the linear scale equals LOD_npx - 0.5."""
+    rows = []
+    for i, rid in enumerate(["R1", "R2", "R3", "R4"]):
+        is_blod = rid == "R4"
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A1",
+                "NPX": NA if is_blod else float(i),
+                "LOD": -1.0,
+                "BelowLOD": is_blod,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+            }
+        )
+    cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD", lod_col="LOD"),
+        below_lod_method="lod_sqrt2",
+    )
+    res = pqc.run_qc(pd.DataFrame(rows), cfg)
+    assert res.wide.loc["R4", "A1"] == -1.5
+
+
+def test_below_lod_preserves_present_vendor_npx_values():
+    """Section 5.4: keep vendor NPX when present on a below-LOD row; only fill missing NPX."""
+    rows = []
+    for i, rid in enumerate(["R1", "R2", "R3", "R4"]):
+        is_blod = rid == "R4"
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A1",
+                "NPX": -2.25 if is_blod else float(1 + i),
+                "BelowLOD": is_blod,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+            }
+        )
+    cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD"),
+        below_lod_method="half_min",
+    )
+    res = pqc.run_qc(pd.DataFrame(rows), cfg)
+    assert res.wide.loc["R4", "A1"] == -2.25
+
+
+def test_unknown_below_lod_method_or_missing_lod_col_raises():
+    import pytest
+
+    df = _long_df()
+    df["BelowLOD"] = False
+    bad_cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD"),
+        below_lod_method="bogus_method",
+    )
+    with pytest.raises(ValueError, match="Unknown below_lod_method"):
+        pqc.run_qc(df, bad_cfg)
+
+    no_lod_cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD", lod_col=None),
+        below_lod_method="lod_sqrt2",
+    )
+    with pytest.raises(ValueError, match="lod_col"):
+        pqc.run_qc(df, no_lod_cfg)
+
+
+def test_build_wide_matrix_retains_all_nan_samples_and_assays():
+    """build_wide_matrix itself must preserve rows and columns whose NPX entries are all NaN."""
+    long_df = pd.DataFrame(
+        [
+            {"ResearchID": "R1", "Assay": "A1", "NPX": 1.0},
+            {"ResearchID": "R1", "Assay": "A2", "NPX": NA},
+            {"ResearchID": "R2", "Assay": "A1", "NPX": NA},
+            {"ResearchID": "R2", "Assay": "A2", "NPX": NA},
+        ]
+    )
+    wide = pmatrix.build_wide_matrix(long_df)
+    assert list(wide.index) == ["R1", "R2"]
+    assert list(wide.columns) == ["A1", "A2"]
+    assert wide.loc["R2"].isna().all()
+    assert wide["A2"].isna().all()
+
+
+def test_run_qc_keeps_flagged_sample_even_when_kept_assays_are_all_nan():
+    """drop_flagged_samples=False must not silently lose samples during wide pivot."""
+    rows = []
+    for rid in ["R1", "R2", "R3", "R4"]:
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A1",
+                "NPX": NA if rid == "R4" else 1.0,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+            }
+        )
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A2",
+                "NPX": NA if rid == "R4" else 2.0,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+            }
+        )
+        rows.append(
+            {
+                "ResearchID": rid,
+                "Assay": "A3",
+                "NPX": 3.0 if rid == "R4" else NA,
+                "SampleType": "SAMPLE",
+                "SampleQC": "PASS",
+                "AssayQC": "PASS",
+            }
+        )
+    res = pqc.run_qc(pd.DataFrame(rows), drop_flagged_samples=False)
+    assert res.stats["final_samples"] == 4
+    assert "R4" in res.wide.index
+    assert res.wide.loc["R4", "A1"] == 1.0
+
+
+def test_handle_missing_knn_handles_all_nan_column_without_shape_crash():
+    wide = pd.DataFrame(
+        {"A1": [1.0, 2.0, NA, 3.0], "A2": [NA, NA, NA, NA]},
+        index=["R1", "R2", "R3", "R4"],
+    )
+    cfg = pconfig.ProteomicsConfig(nan_impute_method="knn", knn_neighbors=2)
+    filled = pqc.handle_missing(wide, cfg)
+    assert list(filled.columns) == ["A1", "A2"]
+    assert filled["A1"].notna().all()
+    assert filled["A2"].isna().all()
+
+
+def test_qc_result_retains_sample_metadata_and_links_batch_columns():
+    res = pqc.run_qc(_long_df())
+    assert not res.sample_metadata.empty
+    assert {"ResearchID", "PlateID", "WellID", "DataAnalysisRefID"} <= set(
+        res.sample_metadata.columns
+    )
+    cohort = pd.DataFrame({"person_id": ["R1", "R2"], "liver_toxicity": [1, 0]})
+    analysis, _ = pmatrix.link_to_cohort(
+        cohort, res.wide, sample_metadata=res.sample_metadata
+    )
+    assert "PlateID" in analysis.columns
+    assert list(analysis["PlateID"]) == ["P1", "P1"]
+
+
+def test_link_to_cohort_rejects_duplicate_cohort_person_ids():
+    import pytest
+
+    wide = pd.DataFrame({"P1": [1.5, 2.5]}, index=["R1", "R2"])
+    cohort_dup = pd.DataFrame(
+        {"person_id": ["R1", "R1", "R2"], "liver_toxicity": [1, 1, 0]}
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        pmatrix.link_to_cohort(cohort_dup, wide)
+
+
+def test_link_to_cohort_rejects_numeric_vs_string_id_mismatch():
+    import pytest
+
+    wide = pd.DataFrame({"P1": [1.5, 2.5]}, index=["101", "102"])
+    cohort_int = pd.DataFrame({"person_id": [101, 102], "liver_toxicity": [1, 0]})
+    with pytest.raises(TypeError, match="dtype"):
+        pmatrix.link_to_cohort(cohort_int, wide)
+
+
+def test_gitignore_anchors_data_and_allows_frozen_panels():
+    import subprocess
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    hyg = subprocess.run(
+        ["bash", "scripts/check_hygiene.sh", ".gitignore"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert hyg.returncode == 0, hyg.stdout + hyg.stderr
+
+    raw_ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "data/raw_olink_npx.tsv"],
+        cwd=repo_root,
+        check=False,
+    )
+    assert raw_ignored.returncode == 0
+
+    panel_ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "data/panel_dili_core_v1.tsv"],
+        cwd=repo_root,
+        check=False,
+    )
+    assert panel_ignored.returncode == 1

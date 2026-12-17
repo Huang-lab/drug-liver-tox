@@ -7,18 +7,18 @@ rather than re-normalizing (§5). Functions operate on the long-format matrix
 counts can be logged at every step for the §5.5 acceptance gate.
 
 Order (§5): sample QC (§5.1) → per-sample missingness flag (§5.1) → assay QC
-(§5.2) → detection filter (§5.2) → pivot to wide → missing-value handling (§5.4).
+(§5.2) → detection filter (§5.2) → below-LOD fill (§5.4) → pivot to wide →
+sporadic missing-value handling (§5.4).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from .config import ProteomicsConfig
-from .matrix import build_wide_matrix
+from .matrix import build_wide_matrix, extract_sample_metadata
 
 
 def _valid_npx_mask(long_df: pd.DataFrame, config: ProteomicsConfig) -> pd.Series:
@@ -36,13 +36,13 @@ def _valid_npx_mask(long_df: pd.DataFrame, config: ProteomicsConfig) -> pd.Serie
 
 
 def apply_sample_qc(
-    long_df: pd.DataFrame, config: Optional[ProteomicsConfig] = None
-) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    long_df: pd.DataFrame, config: ProteomicsConfig | None = None
+) -> tuple[pd.DataFrame, dict[str, int]]:
     """Keep ``SampleQC == PASS`` plasma samples; drop FAIL and controls (§5.1)."""
     config = config or ProteomicsConfig()
     cols = config.columns
     df = long_df
-    stats: Dict[str, int] = {"samples_in": int(df[cols.research_id].nunique())}
+    stats: dict[str, int] = {"samples_in": int(df[cols.research_id].nunique())}
 
     if cols.sample_qc in df:
         keep = df[cols.sample_qc].astype(str).str.upper() == config.sample_qc_pass_value
@@ -59,13 +59,13 @@ def apply_sample_qc(
 
 
 def apply_assay_qc(
-    long_df: pd.DataFrame, config: Optional[ProteomicsConfig] = None
-) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    long_df: pd.DataFrame, config: ProteomicsConfig | None = None
+) -> tuple[pd.DataFrame, dict[str, int]]:
     """Keep ``AssayQC == PASS`` rows; optionally also keep WARN (§5.2, §7.3)."""
     config = config or ProteomicsConfig()
     cols = config.columns
     df = long_df
-    stats: Dict[str, int] = {"assays_in": int(df[cols.assay].nunique())}
+    stats: dict[str, int] = {"assays_in": int(df[cols.assay].nunique())}
 
     if cols.assay_qc in df:
         flag = df[cols.assay_qc].astype(str).str.upper()
@@ -80,17 +80,15 @@ def apply_assay_qc(
 
 def compute_sample_missingness(
     long_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
+    config: ProteomicsConfig | None = None,
     *,
-    n_assays: Optional[int] = None,
+    n_assays: int | None = None,
 ) -> pd.Series:
     """Fraction of assays below LOD / NaN per sample (§5.1).
 
     Denominator is the number of distinct assays in ``long_df`` (or ``n_assays``
     if given). Returns a Series indexed by ResearchID in ``[0, 1]``; higher means
     a worse sample.
-
-    Returns a series with index = ResearchID and values = missingness fraction. Missingness is defined as the fraction of assays for which the NPX value is either NaN or flagged as below
     """
     config = config or ProteomicsConfig()
     cols = config.columns
@@ -108,10 +106,10 @@ def compute_sample_missingness(
 
 def flag_missing_samples(
     long_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
+    config: ProteomicsConfig | None = None,
     *,
-    threshold: Optional[float] = None,
-    n_assays: Optional[int] = None,
+    threshold: float | None = None,
+    n_assays: int | None = None,
 ) -> pd.DataFrame:
     """Tabulate per-sample missingness and a ``sample_qc_fail`` flag (§5.1).
 
@@ -129,9 +127,9 @@ def flag_missing_samples(
 
 def detection_rate(
     long_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
+    config: ProteomicsConfig | None = None,
     *,
-    n_samples: Optional[int] = None,
+    n_samples: int | None = None,
 ) -> pd.Series:
     """Per assay, fraction of samples with a valid NPX value (§5.2).
 
@@ -153,10 +151,9 @@ def detection_rate(
 
 def detection_filter(
     long_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
-) -> Tuple[pd.DataFrame, List[str], Dict[str, int]]:
+    config: ProteomicsConfig | None = None,
+) -> tuple[pd.DataFrame, list[str], dict[str, int]]:
     """Drop assays detected in fewer than ``detection_rate_min`` of samples (§5.2).
-    Drop assays that had rows for fewer than the minimum detection rate of samples. The minimum detection rate is specified in the configuration.
 
     Returns ``(filtered_df, kept_assays, stats)``.
     """
@@ -168,16 +165,63 @@ def detection_filter(
     filtered = long_df[long_df[cols.assay].isin(kept)].copy()
     stats = {
         "assays_before_detection_filter": int(rate.shape[0]),
-        "assays_after_detection_filter": int(len(kept_assays)),
+        "assays_after_detection_filter": len(kept_assays),
     }
     return filtered, kept_assays, stats
 
 
+def apply_below_lod(
+    long_df: pd.DataFrame,
+    config: ProteomicsConfig | None = None,
+) -> pd.DataFrame:
+    """Fill missing NPX values on rows flagged below LOD before sporadic imputation (§5.4).
+
+    NPX is a relative log2-scaled unit (§3), so dividing the linear concentration
+    by 2 subtracts ``1.0`` in NPX space (``min_detected - 1.0``), and dividing LOD
+    by ``sqrt(2)`` subtracts ``0.5`` in NPX space (``lod - 0.5``). Present vendor
+    NPX values on below-LOD rows are preserved per §5.4.
+    """
+    config = config or ProteomicsConfig()
+    cols = config.columns
+    method = config.below_lod_method
+    if method not in {"half_min", "lod_sqrt2", "keep"}:
+        raise ValueError(f"Unknown below_lod_method: {method!r}")
+
+    df = long_df.copy()
+    if method == "lod_sqrt2" and (not cols.lod_col or cols.lod_col not in df.columns):
+        raise ValueError(
+            "below_lod_method='lod_sqrt2' requires ProteomicsColumns.lod_col to be present in long_df."
+        )
+
+    if (
+        not cols.below_lod_col
+        or cols.below_lod_col not in df.columns
+        or method == "keep"
+    ):
+        return df
+
+    below_mask = df[cols.below_lod_col].astype("boolean").fillna(False)
+    fill_mask = below_mask & df[cols.npx].isna()
+    if not bool(fill_mask.any()):
+        return df
+
+    if method == "half_min":
+        detected_mask = ~below_mask & df[cols.npx].notna()
+        min_detected = df.loc[detected_mask].groupby(cols.assay)[cols.npx].min()
+        fill_values = df.loc[fill_mask, cols.assay].map(min_detected - 1.0)
+        df.loc[fill_mask, cols.npx] = fill_values.to_numpy(dtype=float)
+    elif method == "lod_sqrt2":
+        df.loc[fill_mask, cols.npx] = (
+            df.loc[fill_mask, cols.lod_col].astype(float) - 0.5
+        )
+    return df
+
+
 def handle_missing(
     wide_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
+    config: ProteomicsConfig | None = None,
 ) -> pd.DataFrame:
-    """Impute remaining NaNs in the wide matrix (§5.4).
+    """Impute remaining sporadic NaNs in the wide matrix (§5.4).
 
     ``nan_impute_method`` selects per-protein ``median``/``mean`` or ``knn``.
     This global fill is acceptable for EDA/PCA (§6); for the Q2 metric (§7.2) any
@@ -190,11 +234,17 @@ def handle_missing(
     if method == "mean":
         return wide_df.fillna(wide_df.mean(numeric_only=True))
     if method == "knn":
-        from sklearn.impute import KNNImputer
+        if wide_df.empty:
+            return wide_df.copy()
+        valid_cols = [c for c in wide_df.columns if wide_df[c].notna().any()]
+        out = wide_df.copy()
+        if valid_cols:
+            from sklearn.impute import KNNImputer
 
-        imputer = KNNImputer(n_neighbors=config.knn_neighbors)
-        filled = imputer.fit_transform(wide_df)
-        return pd.DataFrame(filled, index=wide_df.index, columns=wide_df.columns)
+            n_neighbors = max(1, min(config.knn_neighbors, len(wide_df)))
+            imputer = KNNImputer(n_neighbors=n_neighbors)
+            out[valid_cols] = imputer.fit_transform(wide_df[valid_cols])
+        return out
     raise ValueError(f"Unknown nan_impute_method: {method!r}")
 
 
@@ -203,11 +253,12 @@ class QCResult:
     """Outputs of the §5 QC sequence, including the §5.5 acceptance-gate inputs."""
 
     wide: pd.DataFrame  # QC'd, imputed participants × proteins matrix
-    wide_raw: pd.DataFrame  # same, before missing-value imputation
+    wide_raw: pd.DataFrame  # same, before sporadic missing-value imputation
     sample_missingness: pd.DataFrame  # per-sample missingness + sample_qc_fail
     detection_rate: pd.Series  # per-assay detection rate (post sample/assay QC)
-    kept_assays: List[str]
-    stats: Dict[str, int] = field(default_factory=dict)
+    kept_assays: list[str]
+    stats: dict[str, int] = field(default_factory=dict)
+    sample_metadata: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     @property
     def n_flagged_samples(self) -> int:
@@ -222,7 +273,7 @@ class QCResult:
 
 def run_qc(
     long_df: pd.DataFrame,
-    config: Optional[ProteomicsConfig] = None,
+    config: ProteomicsConfig | None = None,
     *,
     drop_flagged_samples: bool = False,
 ) -> QCResult:
@@ -235,7 +286,7 @@ def run_qc(
     config = config or ProteomicsConfig()
     cols = config.columns
 
-    stats: Dict[str, int] = {
+    stats: dict[str, int] = {
         "samples_initial": int(long_df[cols.research_id].nunique()),
         "assays_initial": int(long_df[cols.assay].nunique()),
     }
@@ -255,6 +306,9 @@ def run_qc(
         df = df[~df[cols.research_id].isin(failed_ids)].copy()
         stats["samples_after_missingness_drop"] = int(df[cols.research_id].nunique())
 
+    # Capture per-sample batch/plate metadata over retained samples before assay filtering
+    sample_meta = extract_sample_metadata(df, config)
+
     # 5.2 assay QC
     df, s_assay = apply_assay_qc(df, config)
     stats.update(s_assay)
@@ -262,11 +316,17 @@ def run_qc(
     # 5.2 detection filter
     df, kept_assays, s_det = detection_filter(df, config)
     stats.update(s_det)
-    # assay, detection rate
     det = detection_rate(df, config)
 
-    # pivot → wide, then 5.4 missing handling
+    # 5.4 below-LOD fill before pivot + sporadic missing handling
+    df = apply_below_lod(df, config)
     wide_raw = build_wide_matrix(df, config)
+    # Ensure samples retained after sample QC whose kept assays were dropped remain present
+    kept_sample_ids = pd.Index(
+        sorted(sample_meta[cols.research_id].dropna().unique()),
+        name=cols.research_id,
+    )
+    wide_raw = wide_raw.reindex(index=kept_sample_ids, columns=wide_raw.columns)
     wide = handle_missing(wide_raw, config)
 
     stats["final_samples"] = int(wide.shape[0])
@@ -279,6 +339,7 @@ def run_qc(
         detection_rate=det,
         kept_assays=kept_assays,
         stats=stats,
+        sample_metadata=sample_meta,
     )
 
 
