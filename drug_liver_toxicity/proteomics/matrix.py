@@ -33,13 +33,13 @@ _BATCH_FIELDS = (
     "data_analysis_ref_id",
 )
 
-# GAP (§6 EDA/PCA, not yet implemented): batch-effect *discovery* colors the PCs by
-# the technical axes PlateID, WellID, DataAnalysisRefID (reps_removed) plus kit_type
-# and software_version (manifest). This layer only surfaces plate_id + the collapsed
-# data_analysis_ref_id; before §6 can run, extract_sample_metadata must also carry
-# WellID, and kit_type/software_version need joining from the manifest (link on
-# PlateID / RID_PlateID). WellID/kit_type/software_version are diagnostic-only and do
-# not enter the model (§7.4 keeps batch to a single low-df flag).
+# §6 EDA/PCA: batch-effect *discovery* colors the PCs by the technical axes PlateID,
+# WellID, DataAnalysisRefID (all from reps_removed, surfaced here by
+# extract_sample_metadata) plus kit_type and software_version (joined from the
+# manifest). The manifest join lives in proteomics.eda.build_batch_metadata, which
+# wraps this function; the resulting factor frame feeds eda.pca_batch_diagnostics.
+# WellID/kit_type/software_version are diagnostic-only and do not enter the model
+# (§7.4 keeps batch to a single low-df flag).
 
 
 def assert_unique_participants(

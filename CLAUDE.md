@@ -69,10 +69,11 @@ The package is a layered pipeline. Data flows: concept resolution → cohort →
 
 ## Proteomics subpackage
 
-`drug_liver_toxicity/proteomics/` implements `PROTEOMICS_ANALYSIS_PLAN.md` through **§5 (quality
-control)** — associating Olink plasma proteomics (All of Us v9 NPX data) with the `liver_toxicity`
-outcome. Data flow: load → link to cohort → QC. Later stages (covariates, panel selection,
-EDA/PCA §6, per-protein association + FDR and multivariate signature §7) are **not yet implemented**.
+`drug_liver_toxicity/proteomics/` implements `PROTEOMICS_ANALYSIS_PLAN.md` through **§6 (exploratory
+analysis & PCA)** — associating Olink plasma proteomics (All of Us v9 NPX data) with the
+`liver_toxicity` outcome. Data flow: load → link to cohort → QC → EDA/PCA. Later stages (covariates,
+panel selection, per-protein association + FDR and multivariate signature §7) are **not yet
+implemented**.
 
 - `config.py` — dataclasses `ProteomicsConfig`, `ProteomicsColumns`, `ManifestColumns`. Holds the
   mounted-path layout (never commit a local path — it lives in `mounted_path`), file names for the
@@ -95,8 +96,18 @@ EDA/PCA §6, per-protein association + FDR and multivariate signature §7) are *
   rates, kept assays, counts-at-each-step stats). Sample missingness is flagged but kept by default
   (drop vs keep is a sensitivity analysis); `qc_summary` / `QCResult.summary_table` give the §5.5
   counts table.
+- `eda.py` — the §6 exploratory layer, operating on the QC'd wide matrix: `standardize` (per-protein
+  z-score, §6.1), `run_pca` (sklearn PCA → `PCAResult` with scores/loadings/explained-variance and a
+  `scree_table`, §6.2), `pca_batch_diagnostics` (per-(PC, factor) OLS `r2`/p-value quantifying how
+  strongly each PC tracks a technical or biological factor — the number behind the colored PC
+  scatter, §6.3/§6.4), `build_batch_metadata` (assembles that factor frame: in-matrix
+  plate/well/analysis-ref + `kit_type`/`software_version` joined from the manifest), `detect_outliers`
+  (per-PC SD or Mahalanobis flagging, §6.5), and `pc_outcome_association` (logistic
+  `liver_toxicity ~ PC1..PCk + covariates`, §6.6). EDA-grade: standardization/imputation are fit on
+  the whole matrix, not leakage-safe for the §7.2 Q2 metric. Plotting stays in the notebook.
 
-Tests: `tests/test_proteomics_qc.py` covers the QC/matrix/io layer with synthetic long NPX frames.
+Tests: `tests/test_proteomics_qc.py` covers the QC/matrix/io layer and `tests/test_proteomics_eda.py`
+the §6 EDA/PCA layer, both with synthetic long NPX frames.
 
 ## Notebooks
 
