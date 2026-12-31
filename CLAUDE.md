@@ -89,13 +89,17 @@ implemented**.
   `extract_sample_metadata`, `assert_unique_participants` (enforces the 1-sample/participant
   invariant), and `link_to_cohort` (inner-join cohort to protein matrix on
   `person_id == ResearchID`, returns the analysis frame plus a linkage funnel).
-- `qc.py` — the §5 QC sequence: `apply_sample_qc` → `flag_missing_samples` /
-  `compute_sample_missingness` → `apply_assay_qc` → `detection_filter` / `detection_rate` → pivot
-  → `handle_missing` (median/mean/KNN imputation). `run_qc` orchestrates the whole sequence and
+- `qc.py` — the §5 QC sequence: `collapse_duplicate_measurements` → `apply_sample_qc` →
+  `flag_missing_samples` / `compute_sample_missingness` → `apply_assay_qc` → `detection_filter` /
+  `detection_rate` → `apply_below_lod` (§5.4 left-censored fill, on the log2 NPX scale) → pivot
+  → `handle_missing` (median/mean/KNN imputation). The collapse runs **first**: every count below it
+  is per row, so an assay measured in k analysis blocks would otherwise read k times better detected
+  than it is and survive the §5.2 filter. `run_qc` orchestrates the whole sequence and
   returns a `QCResult` (QC'd wide matrix, pre-impute matrix, per-sample missingness, detection
   rates, kept assays, counts-at-each-step stats). Sample missingness is flagged but kept by default
   (drop vs keep is a sensitivity analysis); `qc_summary` / `QCResult.summary_table` give the §5.5
-  counts table.
+  counts table. `run_qc` warns rather than exits quietly when it keeps zero samples or zero assays,
+  which is what a configured value that does not match the file header looks like.
 - `eda.py` — the §6 exploratory layer, operating on the QC'd wide matrix: `standardize` (per-protein
   z-score, §6.1), `run_pca` (sklearn PCA → `PCAResult` with scores/loadings/explained-variance and a
   `scree_table`, §6.2), `pca_batch_diagnostics` (per-(PC, factor) OLS `r2`/p-value quantifying how
