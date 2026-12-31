@@ -26,3 +26,4 @@
 # Committed frozen results are data, not code - keep them out of the language
 # stats and out of review diffs.
 results-*/** linguist-vendored=true
+*.ipynb diff=nbcode
