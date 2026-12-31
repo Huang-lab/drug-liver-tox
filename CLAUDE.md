@@ -98,13 +98,20 @@ implemented**.
   counts table.
 - `eda.py` — the §6 exploratory layer, operating on the QC'd wide matrix: `standardize` (per-protein
   z-score, §6.1), `run_pca` (sklearn PCA → `PCAResult` with scores/loadings/explained-variance and a
-  `scree_table`, §6.2), `pca_batch_diagnostics` (per-(PC, factor) OLS `r2`/p-value quantifying how
-  strongly each PC tracks a technical or biological factor — the number behind the colored PC
-  scatter, §6.3/§6.4), `build_batch_metadata` (assembles that factor frame: in-matrix
-  plate/well/analysis-ref + `kit_type`/`software_version` joined from the manifest), `detect_outliers`
+  `scree_table`, §6.2), `pca_batch_diagnostics` (per-(PC, factor) OLS quantifying how strongly each
+  PC tracks a technical or biological factor — the number behind the colored PC scatter, §6.3/§6.4;
+  **read `r2_adj`, not `r2`** — raw eta² rises with level count for free, so a random ~100-level
+  plate column scores r2 ≈ 0.3-0.5 on a few-hundred-sample cohort; the table is sorted by `r2_adj`
+  and carries BH `qval` over the whole (PC × factor) grid), `build_batch_metadata` (assembles that
+  factor frame: in-matrix plate/well/analysis-ref + `kit_type`/`software_version` joined from the
+  manifest, casting the nominal technical axes to `category` so a numeric plate barcode is never fit
+  as a linear trend), `detect_outliers`
   (per-PC SD or Mahalanobis flagging, §6.5), and `pc_outcome_association` (logistic
-  `liver_toxicity ~ PC1..PCk + covariates`, §6.6). EDA-grade: standardization/imputation are fit on
-  the whole matrix, not leakage-safe for the §7.2 Q2 metric. Plotting stays in the notebook.
+  `liver_toxicity ~ PC1..PCk + covariates`, §6.6; returns `converged`, `separation_suspected` and
+  `dropped_covariates`, and withholds `llr_pvalue`/`prsquared` as NaN when the fit did not converge,
+  because a separated rare-outcome fit otherwise reports pseudo-R² ≈ 1 with every term at p ≈ 1).
+  EDA-grade: standardization/imputation are fit on the whole matrix, not leakage-safe for the §7.2
+  Q2 metric. Plotting stays in the notebook.
 
 Tests: `tests/test_proteomics_qc.py` covers the QC/matrix/io layer and `tests/test_proteomics_eda.py`
 the §6 EDA/PCA layer, both with synthetic long NPX frames.

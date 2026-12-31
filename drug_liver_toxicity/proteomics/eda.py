@@ -23,13 +23,79 @@ fit must happen inside CV folds.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 from .config import ProteomicsConfig
+
+# Technical axes that are *nominal* even when the source file stores them as
+# integers or numeric-looking strings. A plate number is a label, not a
+# quantity: fitting ``PC ~ plate_number`` as a linear term asks whether the PC
+# trends monotonically with the plate index, which is not the batch question and
+# reports ~0 r2 for a strong non-monotone plate effect. These are cast to
+# ``category`` in :func:`build_batch_metadata` so the dtype check below cannot
+# misread them whatever the loader inferred.
+_NOMINAL_FACTOR_FIELDS = ("plate_id", "well_id", "data_analysis_ref_id")
+_NOMINAL_MANIFEST_FIELDS = ("kit_type", "software_version")
+
+
+def _is_categorical_factor(series: pd.Series) -> bool:
+    """Should this factor enter a formula as ``C(x)`` rather than as a number?
+
+    pandas 3 gives string columns the ``str`` dtype, which is **not** ``object``,
+    so the historical ``dtype == object`` test silently misclassified every
+    string factor as numeric. This accepts the whole family: object, the pandas
+    string dtypes, categorical, and boolean.
+    """
+    dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        return True
+    if pd.api.types.is_bool_dtype(dtype):
+        return True
+    if pd.api.types.is_numeric_dtype(dtype):
+        return False
+    # object, str, string[python], string[pyarrow], ... but not datetimes.
+    return not pd.api.types.is_datetime64_any_dtype(dtype)
+
+
+# A logistic coefficient this large is not an effect size, it is the optimizer
+# running away from a separating hyperplane: exp(25) is an odds ratio of 7.2e10.
+_SEPARATION_COEF = 25.0
+
+
+def _separation_suspected(converged: bool, params: np.ndarray) -> bool:
+    """Is this Logit fit quasi-separated, and so not quotable as an estimate?
+
+    Either the optimizer gave up, or it "succeeded" onto a runaway coefficient.
+    """
+    if not converged:
+        return True
+    finite = np.asarray(params, dtype=float)
+    if not np.isfinite(finite).any():
+        return True
+    return bool(np.nanmax(np.abs(finite)) > _SEPARATION_COEF)
+
+
+def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
+    """BH step-up q-values, NaN-safe (NaN p-values stay NaN)."""
+    q = np.full(pvals.shape, np.nan, dtype=float)
+    finite = np.isfinite(pvals)
+    if not finite.any():
+        return q
+    p = pvals[finite]
+    order = np.argsort(p)
+    ranked = p[order]
+    m = ranked.size
+    adj = ranked * m / np.arange(1, m + 1)
+    adj = np.minimum.accumulate(adj[::-1])[::-1]
+    out = np.empty(m, dtype=float)
+    out[order] = np.clip(adj, 0.0, 1.0)
+    q[finite] = out
+    return q
 
 
 def build_batch_metadata(
@@ -47,12 +113,20 @@ def build_batch_metadata(
     batch-like axes are left-joined on ResearchID (§5.3). The result is indexed by
     ResearchID and ready to pass straight to :func:`pca_batch_diagnostics` as
     ``metadata``.
+
+    The technical axes (``PlateID`` / ``WellID`` / ``DataAnalysisRefID`` /
+    ``kit_type`` / ``software_version``) are cast to ``category`` before they are
+    returned. They are nominal labels, and a loader that reads a numeric plate
+    barcode as ``int64`` would otherwise make :func:`pca_batch_diagnostics` fit a
+    *linear trend in plate number* instead of a group effect.
     """
     config = config or ProteomicsConfig()
     cols = config.columns
     meta = sample_metadata
     if meta.index.name != cols.research_id:
         meta = meta.set_index(cols.research_id)
+    else:
+        meta = meta.copy()
 
     if manifest_df is not None:
         mcols = config.manifest_columns
@@ -65,6 +139,13 @@ def build_batch_metadata(
                 .set_index(mcols.research_id)
             )
             meta = meta.join(man, how="left")
+
+    nominal = [getattr(cols, f) for f in _NOMINAL_FACTOR_FIELDS]
+    nominal += [getattr(config.manifest_columns, f) for f in _NOMINAL_MANIFEST_FIELDS]
+    for col in nominal:
+        if col in meta.columns and not isinstance(meta[col].dtype, pd.CategoricalDtype):
+            meta[col] = meta[col].astype("category")
+
     meta.index.name = cols.research_id
     return meta
 
@@ -188,16 +269,27 @@ def pca_batch_diagnostics(
     metadata: pd.DataFrame,
     *,
     factors: Optional[Sequence[str]] = None,
+    categorical: Optional[Iterable[str]] = None,
     id_col: Optional[str] = None,
     n_pcs: int = 5,
 ) -> pd.DataFrame:
     """Quantify how strongly each leading PC tracks each metadata factor (§6.3/§6.4).
 
     This is the number behind the colored PC scatter: for every ``(PC, factor)``
-    pair it fits ``PC ~ factor`` (treating object/categorical factors with ``C()``)
-    and reports the model ``r2`` — for a categorical factor this is eta² (the
-    fraction of that PC's variance explained by group membership), for a numeric
-    factor it is the squared correlation — plus the F-test p-value.
+    pair it fits ``PC ~ factor`` (categorical factors with ``C()``) and reports
+    both the raw ``r2`` and the degrees-of-freedom-adjusted ``r2_adj``, with the
+    F-test ``pval`` and a Benjamini-Hochberg ``qval`` over the whole grid.
+
+    **Read ``r2_adj``, not ``r2``.** Raw eta² grows with the number of levels for
+    free: on a cohort of a few hundred samples spread over ~100 plates, a plate
+    column drawn at random still takes r2 ≈ 0.3-0.5 while its adjusted r2 sits at
+    ~0. Ranking by raw r2 therefore puts the highest-cardinality technical axis on
+    top of the table whether or not it has any effect, and the §7.4 decision to
+    batch-correct hangs on exactly that row. The frame is sorted by ``r2_adj``.
+
+    Factor kind is taken from the dtype (object / string / categorical / boolean
+    ⇒ categorical); pass ``categorical`` to force names that arrive as integer
+    codes. :func:`build_batch_metadata` already casts the known technical axes.
 
     Pass the technical axes available without a join (``PlateID``, ``WellID``,
     ``DataAnalysisRefID``) and, joined from the manifest, ``kit_type`` /
@@ -207,38 +299,53 @@ def pca_batch_diagnostics(
     PC↔age/sex ⇒ a confounder to adjust.
 
     ``metadata`` is indexed by ResearchID (or pass ``id_col`` to set it). Returns a
-    tidy frame sorted by ``r2`` descending: ``[pc, factor, kind, r2, pval, n]``.
+    tidy frame sorted by ``r2_adj`` descending:
+    ``[pc, factor, kind, n_levels, df_model, r2, r2_adj, pval, qval, n]``.
     """
     import statsmodels.formula.api as smf
 
     scores = pca_result.scores
     meta = _align_metadata(scores, metadata, id_col)
+    forced = set(categorical or ())
 
     if factors is None:
         factors = [c for c in meta.columns]
     k = min(n_pcs, scores.shape[1])
     pcs = list(scores.columns[:k])
 
+    columns = [
+        "pc",
+        "factor",
+        "kind",
+        "n_levels",
+        "df_model",
+        "r2",
+        "r2_adj",
+        "pval",
+        "qval",
+        "n",
+    ]
     rows: List[Dict[str, object]] = []
     for factor in factors:
         if factor not in meta.columns:
             continue
         fseries = meta[factor]
-        is_categorical = fseries.dtype == object or isinstance(
-            fseries.dtype, pd.CategoricalDtype
-        )
+        is_categorical = factor in forced or _is_categorical_factor(fseries)
         for pc in pcs:
             pair = pd.DataFrame({"y": scores[pc], "x": fseries}).dropna()
             n = len(pair)
-            r2 = np.nan
-            pval = np.nan
+            n_levels = int(pair["x"].nunique()) if n else 0
+            r2 = r2_adj = pval = np.nan
+            df_model = np.nan
             # Need variation in both the PC and the factor to fit.
-            if n >= 3 and pair["x"].nunique() >= 2:
+            if n >= 3 and n_levels >= 2:
                 formula = "y ~ C(x)" if is_categorical else "y ~ x"
                 try:
                     fit = smf.ols(formula, data=pair).fit()
                     r2 = float(fit.rsquared)
+                    r2_adj = float(fit.rsquared_adj)
                     pval = float(fit.f_pvalue)
+                    df_model = float(fit.df_model)
                 except (ValueError, np.linalg.LinAlgError):
                     pass
             rows.append(
@@ -246,14 +353,20 @@ def pca_batch_diagnostics(
                     "pc": pc,
                     "factor": factor,
                     "kind": "categorical" if is_categorical else "numeric",
+                    "n_levels": n_levels,
+                    "df_model": df_model,
                     "r2": r2,
+                    "r2_adj": r2_adj,
                     "pval": pval,
+                    "qval": np.nan,
                     "n": int(n),
                 }
             )
 
-    out = pd.DataFrame(rows, columns=["pc", "factor", "kind", "r2", "pval", "n"])
-    return out.sort_values("r2", ascending=False, na_position="last").reset_index(
+    out = pd.DataFrame(rows, columns=columns)
+    if not out.empty:
+        out["qval"] = _benjamini_hochberg(out["pval"].to_numpy(dtype=float))
+    return out.sort_values("r2_adj", ascending=False, na_position="last").reset_index(
         drop=True
     )
 
@@ -285,6 +398,9 @@ def detect_outliers(
     (merge on ResearchID) before deciding exclusion (§6.5) — this function does not
     drop anything.
     """
+    if method not in ("sd", "mahalanobis"):
+        raise ValueError(f"unknown method {method!r}; use 'sd' or 'mahalanobis'.")
+
     scores = pca_result.scores
     k = min(n_pcs, scores.shape[1])
     lead = scores.iloc[:, :k]
@@ -297,27 +413,26 @@ def detect_outliers(
     var = lead.var(axis=0, ddof=0).replace(0.0, 1.0)
     mahal2 = (lead.pow(2) / var).sum(axis=1)
 
-    if mahalanobis_threshold is not None:
-        m_thr = float(mahalanobis_threshold)
-    else:
-        alpha = 0.001 if mahalanobis_alpha is None else float(mahalanobis_alpha)
-        try:
-            from scipy.stats import chi2
+    # Only the Mahalanobis arm needs the chi2 quantile. Computing it up front
+    # made the documented "no extra dependency" sd arm fail without SciPy.
+    outlier_mahalanobis = pd.Series(pd.NA, index=lead.index, dtype="boolean")
+    if method == "mahalanobis":
+        if mahalanobis_threshold is not None:
+            m_thr = float(mahalanobis_threshold)
+        else:
+            alpha = 0.001 if mahalanobis_alpha is None else float(mahalanobis_alpha)
+            try:
+                from scipy.stats import chi2
 
-            m_thr = float(chi2.ppf(1.0 - alpha, df=k))
-        except ImportError as exc:  # pragma: no cover - depends on env
-            raise ImportError(
-                "method='mahalanobis' needs SciPy for the χ² cutoff; install scipy "
-                "or pass an explicit mahalanobis_threshold."
-            ) from exc
-    outlier_mahalanobis = mahal2 > m_thr
+                m_thr = float(chi2.ppf(1.0 - alpha, df=k))
+            except ImportError as exc:  # pragma: no cover - depends on env
+                raise ImportError(
+                    "method='mahalanobis' needs SciPy for the χ² cutoff; install "
+                    "scipy or pass an explicit mahalanobis_threshold."
+                ) from exc
+        outlier_mahalanobis = mahal2 > m_thr
 
-    if method == "sd":
-        outlier = outlier_sd
-    elif method == "mahalanobis":
-        outlier = outlier_mahalanobis
-    else:
-        raise ValueError(f"unknown method {method!r}; use 'sd' or 'mahalanobis'.")
+    outlier = outlier_sd if method == "sd" else outlier_mahalanobis
 
     out = pd.DataFrame(
         {
@@ -350,7 +465,21 @@ def pc_outcome_association(
 
     Returns a dict: ``model`` (fitted statsmodels Logit or None on failure),
     ``coef_table`` (coef/OR/pval per term), ``n``, ``n_pcs``, ``n_events``,
-    ``llr_pvalue``, ``prsquared``.
+    ``llr_pvalue``, ``prsquared``, ``converged``, ``separation_suspected``, and
+    ``dropped_covariates`` (covariate columns that did not reach the model).
+
+    Two guard rails, because this is a rare-outcome model and §6.6's printed
+    line is quotable:
+
+    - **Covariates are never dropped silently.** Any covariate column that does
+      not reach the design matrix is listed in ``dropped_covariates`` and warned
+      about.
+    - **A non-converged fit is not reported as an estimate.** With a handful of
+      events and k PCs, perfect separation is routine; statsmodels then returns
+      huge coefficients, per-term p-values near 1, ``prsquared`` ≈ 1 and a tiny
+      ``llr_pvalue``. When ``converged`` is False those two summary numbers are
+      returned as NaN (the fitted ``model`` is still handed back for inspection)
+      so an artifact cannot be read off as a result.
     """
     import statsmodels.api as sm
 
@@ -358,9 +487,15 @@ def pc_outcome_association(
     k = min(n_pcs, scores.shape[1])
     X = scores.iloc[:, :k].copy()
 
+    requested_covariates: List[str] = []
     if covariates is not None:
+        requested_covariates = [str(c) for c in covariates.columns]
         cov = covariates.reindex(X.index)
-        cat_cols = [c for c in cov.columns if cov[c].dtype == object]
+        # pandas 3 string columns are dtype `str`, not `object`; the old
+        # `dtype == object` test matched nothing, so every string covariate
+        # went un-encoded and was then silently discarded by the numeric
+        # select below. The model looked adjusted and was not.
+        cat_cols = [c for c in cov.columns if _is_categorical_factor(cov[c])]
         cov = pd.get_dummies(cov, columns=cat_cols, drop_first=True)
         num_cols = list(cov.select_dtypes(include="number").columns)
         for col in num_cols:
@@ -382,14 +517,30 @@ def pc_outcome_association(
     X = X.dropna(axis=0)
     y = y.reindex(X.index)
 
-    base = {
+    kept = set(X.columns)
+    dropped_covariates = [
+        c
+        for c in requested_covariates
+        if c not in kept and not any(str(t).startswith(f"{c}_") for t in kept)
+    ]
+    if dropped_covariates:
+        warnings.warn(
+            "pc_outcome_association: these covariates did not reach the model, "
+            f"so the fit is NOT adjusted for them: {dropped_covariates}.",
+            stacklevel=2,
+        )
+
+    base: Dict[str, object] = {
         "model": None,
         "coef_table": pd.DataFrame(),
-        "n": int(len(y)),
+        "n": len(y),
         "n_pcs": int(k),
         "n_events": int(y.sum()),
         "llr_pvalue": float("nan"),
         "prsquared": float("nan"),
+        "converged": False,
+        "separation_suspected": False,
+        "dropped_covariates": dropped_covariates,
     }
     if y.nunique() < 2 or X.shape[1] == 0:
         return base
@@ -400,6 +551,10 @@ def pc_outcome_association(
     except (ValueError, np.linalg.LinAlgError) as err:  # pragma: no cover - rare
         print(f"PC-outcome logistic fit failed: {err}")
         return base
+
+    converged = bool(getattr(model, "mle_retvals", {}).get("converged", False))
+    params = np.asarray(model.params, dtype=float)
+    separation = _separation_suspected(converged, params)
 
     coef_table = pd.DataFrame(
         {
@@ -412,8 +567,19 @@ def pc_outcome_association(
         {
             "model": model,
             "coef_table": coef_table,
-            "llr_pvalue": float(model.llr_pvalue),
-            "prsquared": float(model.prsquared),
+            "converged": converged,
+            "separation_suspected": separation,
+            "llr_pvalue": float(model.llr_pvalue) if converged else float("nan"),
+            "prsquared": float(model.prsquared) if converged else float("nan"),
         }
     )
+    if not converged:
+        warnings.warn(
+            "pc_outcome_association: the logistic fit did not converge "
+            f"(n={len(y)}, events={int(y.sum())}, terms={X.shape[1]}); this is "
+            "what perfect separation looks like in a rare-outcome model. "
+            "llr_pvalue and prsquared are returned as NaN because they are not "
+            "estimates. Use a penalized (Firth) fit or fewer PCs.",
+            stacklevel=2,
+        )
     return base
