@@ -30,28 +30,29 @@ import numpy as np
 import pandas as pd
 
 from .config import ProteomicsConfig
-from .matrix import extract_sample_metadata
 
 
 def build_batch_metadata(
-    long_df: pd.DataFrame,
+    sample_metadata: pd.DataFrame,
     manifest_df: Optional[pd.DataFrame] = None,
     config: Optional[ProteomicsConfig] = None,
 ) -> pd.DataFrame:
     """Assemble the per-sample factor frame for §6.3/§6.4 diagnostics.
 
-    Starts from the in-matrix sample metadata (``PlateID``, ``WellID``,
-    ``SampleType``, ``SampleQC``, and the collapsed ``DataAnalysisRefID`` — all from
-    ``reps_removed``, no join) via
-    :func:`~drug_liver_toxicity.proteomics.matrix.extract_sample_metadata`, then,
-    when ``manifest_df`` is given, left-joins the manifest's ``kit_type`` /
-    ``software_version`` batch-like axes on ResearchID (§5.3). The result is indexed
-    by ResearchID and ready to pass straight to :func:`pca_batch_diagnostics` as
+    ``sample_metadata`` is the one-row-per-sample table produced by QC —
+    ``QCResult.sample_metadata`` (ResearchID + ``PlateID`` / ``WellID`` /
+    ``SampleType`` / ``SampleQC`` and the collapsed ``DataAnalysisRefID``, all from
+    ``reps_removed``). It is used as-is (ResearchID set as the index); when
+    ``manifest_df`` is given, the manifest's ``kit_type`` / ``software_version``
+    batch-like axes are left-joined on ResearchID (§5.3). The result is indexed by
+    ResearchID and ready to pass straight to :func:`pca_batch_diagnostics` as
     ``metadata``.
     """
     config = config or ProteomicsConfig()
     cols = config.columns
-    meta = extract_sample_metadata(long_df, config).set_index(cols.research_id)
+    meta = sample_metadata
+    if meta.index.name != cols.research_id:
+        meta = meta.set_index(cols.research_id)
 
     if manifest_df is not None:
         mcols = config.manifest_columns

@@ -187,22 +187,17 @@ def test_pc_outcome_association_single_class_returns_base():
 
 
 def test_build_batch_metadata_joins_manifest():
-    rows = []
-    for rid in ["R1", "R2"]:
-        for assay in ["A1", "A2"]:
-            rows.append(
-                {
-                    "ResearchID": rid,
-                    "Assay": assay,
-                    "NPX": 1.0,
-                    "SampleType": "SAMPLE",
-                    "SampleQC": "PASS",
-                    "PlateID": f"P_{rid}",
-                    "WellID": f"W_{rid}",
-                    "DataAnalysisRefID": "D1",
-                }
-            )
-    long_df = pd.DataFrame(rows)
+    # One row per sample, as produced by QCResult.sample_metadata.
+    sample_metadata = pd.DataFrame(
+        {
+            "ResearchID": ["R1", "R2"],
+            "SampleType": ["SAMPLE", "SAMPLE"],
+            "SampleQC": ["PASS", "PASS"],
+            "PlateID": ["P_R1", "P_R2"],
+            "WellID": ["W_R1", "W_R2"],
+            "DataAnalysisRefID": ["D1", "D1"],
+        }
+    )
     manifest = pd.DataFrame(
         {
             "research_id": ["R1", "R2"],
@@ -211,7 +206,7 @@ def test_build_batch_metadata_joins_manifest():
             "software_version": ["v1", "v2"],
         }
     )
-    meta = peda.build_batch_metadata(long_df, manifest)
+    meta = peda.build_batch_metadata(sample_metadata, manifest)
     assert meta.index.name == "ResearchID"
     assert set(meta.index) == {"R1", "R2"}
     assert meta.loc["R1", "kit_type"] == "HT"
@@ -220,18 +215,18 @@ def test_build_batch_metadata_joins_manifest():
 
 
 def test_build_batch_metadata_without_manifest():
-    long_df = pd.DataFrame(
+    # DataAnalysisRefID already collapsed upstream by extract_sample_metadata.
+    sample_metadata = pd.DataFrame(
         {
-            "ResearchID": ["R1", "R1"],
-            "Assay": ["A1", "A2"],
-            "NPX": [1.0, 2.0],
-            "SampleType": ["SAMPLE", "SAMPLE"],
-            "SampleQC": ["PASS", "PASS"],
-            "PlateID": ["P1", "P1"],
-            "WellID": ["W1", "W1"],
-            "DataAnalysisRefID": ["D1", "D2"],
+            "ResearchID": ["R1"],
+            "SampleType": ["SAMPLE"],
+            "SampleQC": ["PASS"],
+            "PlateID": ["P1"],
+            "WellID": ["W1"],
+            "DataAnalysisRefID": ["D1,D2"],
         }
     )
-    meta = peda.build_batch_metadata(long_df)
-    assert meta.loc["R1", "DataAnalysisRefID"] == "D1,D2"  # collapsed
+    meta = peda.build_batch_metadata(sample_metadata)
+    assert meta.index.name == "ResearchID"
+    assert meta.loc["R1", "DataAnalysisRefID"] == "D1,D2"
     assert "kit_type" not in meta.columns

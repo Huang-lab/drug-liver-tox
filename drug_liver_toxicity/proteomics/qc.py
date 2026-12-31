@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from .config import ProteomicsConfig
-from .matrix import build_wide_matrix
+from .matrix import build_wide_matrix, extract_sample_metadata
 
 
 def _valid_npx_mask(long_df: pd.DataFrame, config: ProteomicsConfig) -> pd.Series:
@@ -204,6 +204,7 @@ class QCResult:
 
     wide: pd.DataFrame  # QC'd, imputed participants × proteins matrix
     wide_raw: pd.DataFrame  # same, before missing-value imputation
+    sample_metadata: pd.DataFrame  # one row per sample (plate/well/QC/ref), §6 batch meta
     sample_missingness: pd.DataFrame  # per-sample missingness + sample_qc_fail
     detection_rate: pd.Series  # per-assay detection rate (post sample/assay QC)
     kept_assays: List[str]
@@ -265,9 +266,18 @@ def run_qc(
     # assay, detection rate
     det = detection_rate(df, config)
 
-    # pivot → wide, then 5.4 missing handling
+    # pivot → wide, then 5.4 missing handling. build_wide_matrix also asserts the
+    # 1-sample/participant invariant on `df`.
     wide_raw = build_wide_matrix(df, config)
     wide = handle_missing(wide_raw, config)
+
+    # Per-sample factor table for §6 batch diagnostics. Collapsed from the *QC'd*
+    # long frame (which just passed the uniqueness assertion above), so it is one
+    # row per sample with no duplicate sample contexts — unlike the pre-QC frame,
+    # which still carries FAIL/control draws and can map a ResearchID to several
+    # contexts. Travels with the QCResult keyed by the same ResearchID as `wide`,
+    # so the heavy long frame need not be passed on to build_batch_metadata.
+    sample_metadata = extract_sample_metadata(df, config)
 
     stats["final_samples"] = int(wide.shape[0])
     stats["final_proteins"] = int(wide.shape[1])
@@ -275,6 +285,7 @@ def run_qc(
     return QCResult(
         wide=wide,
         wide_raw=wide_raw,
+        sample_metadata=sample_metadata,
         sample_missingness=missingness,
         detection_rate=det,
         kept_assays=kept_assays,
