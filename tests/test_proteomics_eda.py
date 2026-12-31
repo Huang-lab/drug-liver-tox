@@ -230,3 +230,287 @@ def test_build_batch_metadata_without_manifest():
     assert meta.index.name == "ResearchID"
     assert meta.loc["R1", "DataAnalysisRefID"] == "D1,D2"
     assert "kit_type" not in meta.columns
+
+
+# --------------------------------------------------------------------------
+# Validity of the §6 diagnostics: what the numbers are allowed to claim.
+# --------------------------------------------------------------------------
+
+
+def _null_cohort(n=300, p=120, n_plates=80, seed=2026):
+    """A deliberately NULL cohort: random NPX, random plate, random outcome."""
+    rng = np.random.default_rng(seed)
+    ids = pd.Index([f"R{i:05d}" for i in range(n)], name="ResearchID")
+    wide = pd.DataFrame(
+        rng.normal(size=(n, p)), index=ids, columns=[f"A{j:03d}" for j in range(p)]
+    )
+    plate = pd.Series(
+        [f"PLATE_{int(v)}" for v in rng.integers(0, n_plates, size=n)],
+        index=ids,
+        name="PlateID",
+    )
+    return wide, plate
+
+
+def test_string_factor_is_reported_as_categorical_on_pandas_3():
+    """pandas 3 gives string columns dtype `str`, which is not `object`."""
+    wide, plate = _null_cohort(n=120, p=30, n_plates=4)
+    res = peda.run_pca(wide, n_components=3)
+    meta = pd.DataFrame({"PlateID": plate}, index=wide.index)
+    assert meta["PlateID"].dtype != object  # the dtype the old check looked for
+    diag = peda.pca_batch_diagnostics(res, meta, n_pcs=1)
+    assert diag.iloc[0]["kind"] == "categorical"
+
+
+def test_integer_coded_plate_is_not_fit_as_a_linear_trend():
+    """A numeric plate barcode is a label. Casting it must not lose the effect."""
+    rng = np.random.default_rng(5)
+    n, p, n_plates = 200, 30, 8
+    plate_i = rng.integers(0, n_plates, size=n)
+    # strong but NON-monotone offset in plate number
+    shift = np.array([0.0, 6.0, -6.0, 6.0, -6.0, 6.0, -6.0, 0.0])
+    mat = rng.normal(size=(n, p))
+    mat[:, :8] += shift[plate_i][:, None]
+    ids = pd.Index([f"R{i:04d}" for i in range(n)], name="ResearchID")
+    wide = pd.DataFrame(mat, index=ids, columns=[f"A{j}" for j in range(p)])
+    res = peda.run_pca(wide, n_components=3)
+
+    raw = pd.DataFrame({"ResearchID": ids, "PlateID": plate_i})
+    meta = peda.build_batch_metadata(raw, None)
+    # build_batch_metadata must make the nominal axis categorical...
+    assert isinstance(meta["PlateID"].dtype, pd.CategoricalDtype)
+    diag = peda.pca_batch_diagnostics(res, meta, n_pcs=1)
+    row = diag[diag["factor"] == "PlateID"].iloc[0]
+    assert row["kind"] == "categorical"
+    # ...so the real plate effect is recovered, not reported as ~0.03.
+    assert row["r2"] > 0.9
+    # and the explicit override works even without build_batch_metadata.
+    forced = peda.pca_batch_diagnostics(
+        res,
+        pd.DataFrame({"PlateID": plate_i}, index=ids),
+        categorical=["PlateID"],
+        n_pcs=1,
+    )
+    assert forced.iloc[0]["r2"] > 0.9
+
+
+def test_batch_diagnostics_reports_adjusted_r2_and_sorts_by_it():
+    """Raw eta2 grows with level count for free; the table must not rank on it."""
+    wide, plate = _null_cohort()
+    res = peda.run_pca(wide, n_components=3)
+    rng = np.random.default_rng(1)
+    # a real, low-df effect on PC1 of modest size
+    pc1 = res.scores["PC1"]
+    sex = pd.Series(
+        np.where(pc1 + rng.normal(0, pc1.std() * 2.5, len(pc1)) > 0, "Male", "Female"),
+        index=wide.index,
+    )
+    meta = peda.build_batch_metadata(
+        pd.DataFrame({"ResearchID": wide.index, "PlateID": plate.to_numpy()}), None
+    ).join(pd.DataFrame({"sex_at_birth": sex}))
+
+    diag = peda.pca_batch_diagnostics(res, meta, n_pcs=1)
+    assert {"r2_adj", "qval", "n_levels", "df_model"} <= set(diag.columns)
+
+    plate_row = diag[diag["factor"] == "PlateID"].iloc[0]
+    sex_row = diag[diag["factor"] == "sex_at_birth"].iloc[0]
+    # plate is random: raw r2 is inflated by df, adjusted r2 is not.
+    assert plate_row["r2"] > 0.15
+    assert plate_row["r2_adj"] < plate_row["r2"] / 3
+    assert plate_row["n_levels"] > 10
+    # the table is ranked by the honest number, so random plate is not on top.
+    assert diag.iloc[0]["factor"] == "sex_at_birth"
+    assert sex_row["r2_adj"] > plate_row["r2_adj"]
+
+
+def test_batch_diagnostics_adds_bh_qvalues_over_the_grid():
+    wide, plate = _null_cohort(n=150, p=40, n_plates=5)
+    res = peda.run_pca(wide, n_components=5)
+    meta = pd.DataFrame({"PlateID": plate}, index=wide.index)
+    diag = peda.pca_batch_diagnostics(res, meta, n_pcs=5)
+    assert "qval" in diag.columns
+    ok = diag.dropna(subset=["pval", "qval"])
+    assert len(ok) == 5
+    assert (ok["qval"] >= ok["pval"] - 1e-12).all()
+    assert (ok["qval"] <= 1.0).all()
+
+
+def test_pc_outcome_association_does_not_drop_string_covariates_silently():
+    wide, _ = _null_cohort(n=200, p=40)
+    res = peda.run_pca(wide, n_components=3)
+    rng = np.random.default_rng(11)
+    outcome = pd.Series(rng.binomial(1, 0.3, size=len(wide)), index=wide.index)
+    covs = pd.DataFrame(
+        {
+            "age": rng.normal(60, 10, size=len(wide)),
+            "sex_at_birth": rng.choice(["Male", "Female"], size=len(wide)),
+        },
+        index=wide.index,
+    )
+    assert covs["sex_at_birth"].dtype != object  # pandas 3 `str`
+    out = peda.pc_outcome_association(res, outcome, covariates=covs, n_pcs=3)
+    terms = [str(t) for t in out["coef_table"].index]
+    assert any(t.startswith("sex_at_birth") for t in terms)
+    assert out["dropped_covariates"] == []
+
+
+def test_pc_outcome_association_reports_what_it_dropped():
+    wide, _ = _null_cohort(n=120, p=30)
+    res = peda.run_pca(wide, n_components=2)
+    rng = np.random.default_rng(4)
+    outcome = pd.Series(rng.binomial(1, 0.3, size=len(wide)), index=wide.index)
+    covs = pd.DataFrame(
+        {"age": rng.normal(60, 10, size=len(wide)), "bmi": np.nan},
+        index=wide.index,
+    )
+    out = peda.pc_outcome_association(res, outcome, covariates=covs, n_pcs=2)
+    assert out["dropped_covariates"] == ["bmi"]
+
+
+def test_nonconverged_separated_fit_is_not_reported_as_an_estimate():
+    """Perfect separation must not surface as pseudo-R2 = 1.000 and a tiny LLR p."""
+    wide, _ = _null_cohort(n=400, p=100)
+    res = peda.run_pca(wide, n_components=5)
+    # 8 cases, all at the extreme of PC1 -> separable
+    sep = pd.Series(0, index=wide.index)
+    sep.iloc[np.argsort(res.scores["PC1"].to_numpy())[-8:]] = 1
+    out = peda.pc_outcome_association(res, sep, n_pcs=5)
+    assert out["converged"] is False
+    assert out["separation_suspected"] is True
+    assert np.isnan(out["llr_pvalue"])
+    assert np.isnan(out["prsquared"])
+    assert out["model"] is not None  # still inspectable
+
+
+def test_converged_fit_still_reports_its_summary_numbers():
+    wide, _ = _null_cohort(n=300, p=60)
+    res = peda.run_pca(wide, n_components=3)
+    rng = np.random.default_rng(9)
+    outcome = pd.Series(rng.binomial(1, 0.4, size=len(wide)), index=wide.index)
+    out = peda.pc_outcome_association(res, outcome, n_pcs=3)
+    assert out["converged"] is True
+    assert out["separation_suspected"] is False
+    assert np.isfinite(out["llr_pvalue"])
+    assert np.isfinite(out["prsquared"])
+
+
+def test_detect_outliers_sd_arm_does_not_need_the_chi2_quantile():
+    """The sd arm is documented as dependency-free; it must not call SciPy."""
+    import builtins
+
+    wide, _ = _null_cohort(n=80, p=20)
+    res = peda.run_pca(wide, n_components=3)
+    real_import = builtins.__import__
+
+    def no_scipy(name, *args, **kwargs):
+        if name.startswith("scipy"):
+            raise ImportError("scipy blocked for this test")
+        return real_import(name, *args, **kwargs)
+
+    builtins.__import__ = no_scipy
+    try:
+        out = peda.detect_outliers(res, n_pcs=3, method="sd", n_sd=5.0)
+    finally:
+        builtins.__import__ = real_import
+    assert "outlier" in out.columns
+    assert len(out) == len(wide)
+
+
+def test_detect_outliers_rejects_unknown_method_before_any_work():
+    wide, _ = _null_cohort(n=50, p=10)
+    res = peda.run_pca(wide, n_components=2)
+    try:
+        peda.detect_outliers(res, method="bogus")
+    except ValueError as err:
+        assert "bogus" in str(err)
+    else:
+        raise AssertionError("expected ValueError on unknown method")
+
+
+# --------------------------------------------------------------------------
+# Unit-level guarantees behind the §6 numbers.
+# --------------------------------------------------------------------------
+
+
+def test_is_categorical_factor_covers_the_whole_string_family():
+    assert peda._is_categorical_factor(pd.Series(["a", "b"], dtype=object))
+    assert peda._is_categorical_factor(pd.Series(["a", "b"]))  # pandas 3 `str`
+    assert peda._is_categorical_factor(pd.Series(["a", "b"], dtype="string"))
+    assert peda._is_categorical_factor(pd.Series(["a", "b"], dtype="category"))
+    assert peda._is_categorical_factor(pd.Series([True, False]))  # boolean
+    assert not peda._is_categorical_factor(pd.Series([1.0, 2.0]))
+    assert not peda._is_categorical_factor(pd.Series([1, 2]))
+    assert not peda._is_categorical_factor(pd.to_datetime(pd.Series(["2026-01-01"])))
+
+
+def test_benjamini_hochberg_matches_statsmodels():
+    """Oracle test: our BH must equal statsmodels' fdr_bh on every case."""
+    from statsmodels.stats.multitest import multipletests
+
+    cases = [
+        [0.001, 0.008, 0.039, 0.041, 0.042],
+        [0.01],
+        [0.01, 0.9],
+        [0.01] * 20,
+        [0.9, 0.95],
+        [0.2, 0.04, 0.6, 0.004, 0.5, 0.0001],
+    ]
+    for case in cases:
+        arr = np.array(case, dtype=float)
+        mine = peda._benjamini_hochberg(arr)
+        ref = multipletests(arr, method="fdr_bh")[1]
+        assert np.allclose(mine, ref), (case, mine, ref)
+        # step-up monotonicity in p-value order
+        order = np.argsort(arr)
+        assert (np.diff(mine[order]) >= -1e-12).all()
+
+
+def test_benjamini_hochberg_applies_the_multiplicity_factor():
+    """One test at p=0.01 stays 0.01; the same p among 2 tests becomes 0.02."""
+    assert np.isclose(peda._benjamini_hochberg(np.array([0.01]))[0], 0.01)
+    assert np.isclose(peda._benjamini_hochberg(np.array([0.01, 0.9]))[0], 0.02)
+    assert np.isclose(peda._benjamini_hochberg(np.array([0.001, 0.4, 0.8]))[0], 0.003)
+
+
+def test_benjamini_hochberg_keeps_nan_and_clips_at_one():
+    q = peda._benjamini_hochberg(np.array([np.nan, 0.9, 0.95]))
+    assert np.isnan(q[0])
+    assert (q[1:] <= 1.0).all()
+    assert peda._benjamini_hochberg(np.array([np.nan, np.nan])).shape == (2,)
+
+
+def test_separation_suspected_flags_nonconvergence_independently_of_coef_size():
+    small = np.array([0.1, -0.2, 0.3])
+    assert peda._separation_suspected(False, small) is True  # not converged
+    assert peda._separation_suspected(True, small) is False
+    assert peda._separation_suspected(True, np.array([0.1, 300.0])) is True
+    assert peda._separation_suspected(True, np.array([np.nan, np.nan])) is True
+
+
+def test_dropped_covariates_emit_a_warning():
+    import warnings as _w
+
+    wide, _ = _null_cohort(n=120, p=30)
+    res = peda.run_pca(wide, n_components=2)
+    rng = np.random.default_rng(4)
+    outcome = pd.Series(rng.binomial(1, 0.3, size=len(wide)), index=wide.index)
+    covs = pd.DataFrame({"bmi": np.nan}, index=wide.index)
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        peda.pc_outcome_association(res, outcome, covariates=covs, n_pcs=2)
+    msgs = [str(x.message) for x in caught]
+    assert any("NOT adjusted" in m and "bmi" in m for m in msgs), msgs
+
+
+def test_nonconvergence_emits_a_warning():
+    import warnings as _w
+
+    wide, _ = _null_cohort(n=400, p=100)
+    res = peda.run_pca(wide, n_components=5)
+    sep = pd.Series(0, index=wide.index)
+    sep.iloc[np.argsort(res.scores["PC1"].to_numpy())[-8:]] = 1
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        peda.pc_outcome_association(res, sep, n_pcs=5)
+    msgs = [str(x.message) for x in caught]
+    assert any("did not converge" in m for m in msgs), msgs

@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pandas",
     "numpy",
+    "scipy",
     "statsmodels",
     "scikit-learn",
     "pyarrow",
