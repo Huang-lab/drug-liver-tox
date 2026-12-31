@@ -35,9 +35,11 @@ class ProteomicsColumns:
     plate_id: str = "PlateID"
     well_id: str = "WellID"
     data_analysis_ref_id: str = "DataAnalysisRefID"
-    # Optional below-LOD indicator, if the file provides one. When None, a value
-    # counts as "missing" only when NPX is NaN (§5.1).
+    # Optional below-LOD indicator and per-assay LOD column, if the file provides
+    # them. When below_lod_col is None, a value counts as "missing" only when NPX
+    # is NaN (§5.1). lod_col is required by below_lod_method="lod_sqrt2".
     below_lod_col: Optional[str] = None
+    lod_col: Optional[str] = None
 
 
 @dataclass
@@ -69,9 +71,7 @@ class ProteomicsConfig:
     mounted_path: Optional[str] = None
     manifest_file: str = "manifest.tsv"
     # The analysis-ready, cross-batch-harmonized matrix: 1 sample/participant.
-    reps_removed_file: str = (
-        "npx/batch_normalized/Olink_10k_aou_v9_reps_removed.tsv.gz"
-    )
+    reps_removed_file: str = "npx/batch_normalized/Olink_10k_aou_v9_reps_removed.tsv.gz"
     # Same harmonization but with the 127 technical replicates retained.
     normalized_file: str = "npx/batch_normalized/Olink_10k_aou_v9_normalized.tsv.gz"
     parquet_dir: str = "npx/parquet"
@@ -99,7 +99,14 @@ class ProteomicsConfig:
     detection_rate_min: float = 0.50
 
     # --- QC: missing-value handling (§5.4) ---
-    # below-LOD fill: "lod_sqrt2" (LOD/sqrt2), "half_min" (half per-assay min).
+    # Below-LOD fill for rows flagged below LOD whose NPX is missing. NPX is a
+    # relative *log2* unit (§3), so halving the linear concentration subtracts
+    # 1.0 and dividing LOD by sqrt(2) subtracts 0.5. Applying the linear forms
+    # (0.5 * min, lod / sqrt(2)) to log2 NPX is wrong in general and inverts the
+    # ordering outright whenever NPX is negative (0.5 * -2.0 = -1.0 > -2.0).
+    #   "half_min"  -> min_detected_npx - 1.0
+    #   "lod_sqrt2" -> lod_npx - 0.5   (needs ProteomicsColumns.lod_col)
+    #   "keep"      -> leave below-LOD NPX missing for the sporadic imputer
     below_lod_method: str = "half_min"
     # sporadic NaN fill: "median" | "mean" | "knn". Median is more robust than
     # the column-mean used by the getting-started notebook.

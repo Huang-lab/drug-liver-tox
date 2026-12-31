@@ -181,9 +181,7 @@ def test_collapse_duplicate_measurements_mean():
 
 def test_collapse_duplicate_measurements_prefer_latest_ref():
     df = _triplicated_df()
-    out, stats = pmatrix.collapse_duplicate_measurements(
-        df, policy="prefer_latest_ref"
-    )
+    out, stats = pmatrix.collapse_duplicate_measurements(df, policy="prefer_latest_ref")
     assert stats["duplicate_groups"] == 1
     row = out[(out["ResearchID"] == "R1") & (out["Assay"] == "A1")]
     assert len(row) == 1
@@ -280,3 +278,274 @@ def test_load_npx_normalized_from_path(tmp_path):
     )
     assert list(loaded.columns) == ["ResearchID", "Assay", "NPX"]
     assert len(loaded) == len(long_df)
+
+
+# --------------------------------------------------------------------------
+# §5 counts must describe samples, not rows.
+# --------------------------------------------------------------------------
+
+
+def _row(rid, assay, npx, ref="D3", below=None):
+    row = {
+        "ResearchID": rid,
+        "Assay": assay,
+        "NPX": npx,
+        "SampleQC": "PASS",
+        "AssayQC": "PASS",
+        "SampleType": "SAMPLE",
+        "PlateID": "P1",
+        "WellID": "A1",
+        "DataAnalysisRefID": ref,
+    }
+    if below is not None:
+        row["BelowLOD"] = below
+    return row
+
+
+def _cross_block_df():
+    """4 samples. GBP1 is measured for ONE of them, in three analysis blocks.
+
+    True detection rate for GBP1 is 1/4 = 0.25, below the 0.50 default. Counted
+    over rows instead of samples it reads 3/4 = 0.75 and survives §5.2.
+    """
+    rows = []
+    for rid in ("R1", "R2", "R3", "R4"):
+        rows.append(_row(rid, "A1", 5.0))
+        rows.append(_row(rid, "A2", 6.0))
+    for ref, npx in (("D3", 3.0), ("D4", 3.6), ("D5", 4.2)):
+        rows.append(_row("R1", "GBP1", npx, ref=ref))
+    return pd.DataFrame(rows)
+
+
+def test_detection_rate_counts_samples_not_rows():
+    df = _cross_block_df()
+    collapsed, _ = pmatrix.collapse_duplicate_measurements(df)
+    assert pqc.detection_rate(collapsed)["GBP1"] == 0.25
+
+
+def test_cross_block_assay_does_not_survive_the_detection_filter():
+    """The §5.2 decision must be made on the collapsed frame."""
+    df = _cross_block_df()
+    # Counted over rows, GBP1 reads 0.75 and clears the 0.50 cutoff.
+    assert pqc.detection_rate(df)["GBP1"] == 0.75
+    result = pqc.run_qc(df)
+    assert "GBP1" not in result.kept_assays
+    assert "GBP1" not in result.wide.columns
+    assert "GBP1" not in result.detection_rate.index
+    assert result.stats["assays_before_detection_filter"] == 3
+    assert result.stats["final_proteins"] == 2
+    assert result.stats["duplicate_groups_collapsed"] == 1
+    assert result.stats["duplicate_rows_collapsed"] == 3
+
+
+def test_qc_result_detection_rate_describes_the_matrix_it_ships():
+    result = pqc.run_qc(_cross_block_df())
+    kept = {
+        a
+        for a, r in result.detection_rate.items()
+        if r >= pconfig.ProteomicsConfig().detection_rate_min
+    }
+    assert kept == set(result.wide.columns)
+
+
+def test_detection_rate_above_one_is_not_silently_clipped():
+    import warnings
+
+    rows = [_row("R1", "X", 1.0, ref=f"D{i}") for i in range(6)]
+    rows += [_row(r, "Y", 1.0) for r in ("R1", "R2", "R3", "R4")]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pqc.detection_rate(pd.DataFrame(rows))
+    assert any("exceeded 1.0" in str(w.message) for w in caught), [
+        str(w.message) for w in caught
+    ]
+
+
+# --------------------------------------------------------------------------
+# A QC run that keeps nothing must say so.
+# --------------------------------------------------------------------------
+
+
+def test_run_qc_warns_when_it_keeps_no_samples():
+    import warnings
+
+    rows = []
+    for rid in ("R1", "R2"):
+        r = _row(rid, "A1", 5.0)
+        r["SampleType"] = "PLASMA"  # not the configured "SAMPLE"
+        rows.append(r)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = pqc.run_qc(pd.DataFrame(rows))
+    assert result.stats["final_samples"] == 0
+    msgs = [str(w.message) for w in caught]
+    assert any("kept 0 of 2 samples" in m and "keep_sample_types" in m for m in msgs), (
+        msgs
+    )
+
+
+# --------------------------------------------------------------------------
+# §5.4 below-LOD handling.
+# --------------------------------------------------------------------------
+
+
+def _lod_config(method="half_min"):
+    cols = pconfig.ProteomicsColumns(below_lod_col="BelowLOD", lod_col="LOD")
+    return pconfig.ProteomicsConfig(columns=cols, below_lod_method=method)
+
+
+def _below_lod_df():
+    rows = [
+        _row("R1", "A1", 4.0, below=False),
+        _row("R2", "A1", 5.0, below=False),
+        _row("R3", "A1", 6.0, below=False),
+        _row("R4", "A1", NA, below=True),
+    ]
+    for r in rows:
+        r["LOD"] = 3.0
+    return pd.DataFrame(rows)
+
+
+def test_below_lod_method_is_actually_read():
+    """It was declared and never referenced; all methods gave one matrix."""
+    df = _below_lod_df()
+    half = pqc.apply_below_lod(df, _lod_config("half_min"))
+    sqrt2 = pqc.apply_below_lod(df, _lod_config("lod_sqrt2"))
+    keep = pqc.apply_below_lod(df, _lod_config("keep"))
+    v_half = float(half.loc[half["ResearchID"] == "R4", "NPX"].iloc[0])
+    v_sqrt2 = float(sqrt2.loc[sqrt2["ResearchID"] == "R4", "NPX"].iloc[0])
+    assert v_half != v_sqrt2
+    assert np.isnan(keep.loc[keep["ResearchID"] == "R4", "NPX"].iloc[0])
+
+
+def test_below_lod_fill_is_on_the_log2_scale_and_below_every_detected_value():
+    df = _below_lod_df()
+    filled = pqc.apply_below_lod(df, _lod_config("half_min"))
+    v = float(filled.loc[filled["ResearchID"] == "R4", "NPX"].iloc[0])
+    assert v == 4.0 - 1.0  # min detected minus 1 on the log2 scale
+    assert v < 4.0  # below every detected sample, not at their median
+    filled2 = pqc.apply_below_lod(df, _lod_config("lod_sqrt2"))
+    assert float(filled2.loc[filled2["ResearchID"] == "R4", "NPX"].iloc[0]) == 2.5
+
+
+def test_below_lod_fill_stays_below_minimum_for_negative_npx():
+    """Linear 0.5*min inverts the ordering when log2 NPX is negative."""
+    rows = [
+        _row("R1", "A1", -2.0, below=False),
+        _row("R2", "A1", -1.0, below=False),
+        _row("R3", "A1", 0.5, below=False),
+        _row("R4", "A1", NA, below=True),
+    ]
+    for r in rows:
+        r["LOD"] = -2.0
+    filled = pqc.apply_below_lod(pd.DataFrame(rows), _lod_config("half_min"))
+    v = float(filled.loc[filled["ResearchID"] == "R4", "NPX"].iloc[0])
+    assert v == -3.0
+    assert v < -2.0  # the linear form would give -1.0, ABOVE the minimum
+
+
+def test_unknown_below_lod_method_is_rejected():
+    try:
+        pqc.apply_below_lod(_below_lod_df(), _lod_config("NOT_A_METHOD"))
+    except ValueError as err:
+        assert "NOT_A_METHOD" in str(err)
+    else:
+        raise AssertionError("expected ValueError on unknown below_lod_method")
+
+
+def test_lod_sqrt2_requires_the_lod_column():
+    cfg = pconfig.ProteomicsConfig(
+        columns=pconfig.ProteomicsColumns(below_lod_col="BelowLOD"),
+        below_lod_method="lod_sqrt2",
+    )
+    try:
+        pqc.apply_below_lod(_below_lod_df(), cfg)
+    except ValueError as err:
+        assert "lod_col" in str(err)
+    else:
+        raise AssertionError("expected ValueError when lod_col is absent")
+
+
+def test_present_vendor_npx_on_a_below_lod_row_is_preserved():
+    df = _below_lod_df()
+    df.loc[df["ResearchID"] == "R4", "NPX"] = 3.9  # vendor reported a value
+    filled = pqc.apply_below_lod(df, _lod_config("half_min"))
+    assert float(filled.loc[filled["ResearchID"] == "R4", "NPX"].iloc[0]) == 3.9
+
+
+# --------------------------------------------------------------------------
+# Nothing that passed sample QC may vanish without a count saying so.
+# --------------------------------------------------------------------------
+
+
+def test_pass_sample_with_no_kept_assay_is_not_dropped_by_the_pivot():
+    rows = []
+    for rid in ("R1", "R2", "R3"):
+        rows += [_row(rid, "A1", 5.0), _row(rid, "A2", 6.0), _row(rid, "A3", NA)]
+    rows += [_row("R4", "A1", NA), _row("R4", "A2", NA), _row("R4", "A3", 7.0)]
+    result = pqc.run_qc(pd.DataFrame(rows), drop_flagged_samples=False)
+    assert "R4" in result.wide.index
+    assert result.stats["final_samples"] == result.stats["samples_after_sample_qc"]
+
+
+def test_knn_imputation_survives_an_all_nan_assay():
+    wide = pd.DataFrame(
+        {"A1": [1.0, 2.0, 3.0], "A2": [NA, NA, NA]},
+        index=pd.Index(["R1", "R2", "R3"], name="ResearchID"),
+    )
+    out = pqc.handle_missing(wide, pconfig.ProteomicsConfig(nan_impute_method="knn"))
+    assert list(out.columns) == ["A1", "A2"]
+    assert out["A2"].isna().all()
+    assert not out["A1"].isna().any()
+
+
+def test_run_qc_collapses_duplicates_exactly_once():
+    """run_qc owns the collapse; the pivot must not repeat it."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pqc.run_qc(_cross_block_df())
+    collapse_warnings = [
+        str(w.message)
+        for w in caught
+        if "duplicate (ResearchID, Assay)" in str(w.message)
+    ]
+    assert len(collapse_warnings) == 1, collapse_warnings
+    assert "before QC counting" in collapse_warnings[0]
+
+
+def test_run_qc_applies_the_below_lod_fill_before_the_pivot():
+    """End to end: the below-LOD sample must not land on the detected median."""
+    rows = [
+        _row("R1", "A1", 4.0, below=False),
+        _row("R2", "A1", 5.0, below=False),
+        _row("R3", "A1", 6.0, below=False),
+        _row("R4", "A1", NA, below=True),
+    ]
+    for rid in ("R1", "R2", "R3", "R4"):
+        rows.append(_row(rid, "A2", 1.0, below=False))
+    for r in rows:
+        r["LOD"] = 3.0
+    result = pqc.run_qc(pd.DataFrame(rows), _lod_config("half_min"))
+    v = float(result.wide.loc["R4", "A1"])
+    assert v == 3.0  # min detected (4.0) minus 1.0 on the log2 scale
+    assert v != 5.0  # NOT the median of the detected samples
+
+
+def test_half_min_uses_detected_values_only():
+    """A below-LOD row carrying a low vendor NPX must not define the minimum."""
+    rows = [
+        _row("R1", "A1", 4.0, below=False),
+        _row("R2", "A1", 5.0, below=False),
+        _row("R3", "A1", 0.5, below=True),  # below LOD, value present
+        _row("R4", "A1", NA, below=True),  # below LOD, value missing -> filled
+    ]
+    for r in rows:
+        r["LOD"] = 3.0
+    filled = pqc.apply_below_lod(pd.DataFrame(rows), _lod_config("half_min"))
+    v = float(filled.loc[filled["ResearchID"] == "R4", "NPX"].iloc[0])
+    assert v == 3.0  # 4.0 - 1.0, from the DETECTED minimum
+    assert v != -0.5  # not 0.5 - 1.0, which would come from the below-LOD row
+    # the present below-LOD value is left alone
+    assert float(filled.loc[filled["ResearchID"] == "R3", "NPX"].iloc[0]) == 0.5

@@ -29,9 +29,7 @@ _SAMPLE_ID_FIELDS = (
 # within a ResearchID (it varies along the protein axis). It is therefore finer
 # than sample identity: it must be excluded from the uniqueness key and collapsed
 # (not fanned out) when building a one-row-per-sample metadata table (§5.3/§6).
-_BATCH_FIELDS = (
-    "data_analysis_ref_id",
-)
+_BATCH_FIELDS = ("data_analysis_ref_id",)
 
 # §6 EDA/PCA: batch-effect *discovery* colors the PCs by the technical axes PlateID,
 # WellID, DataAnalysisRefID (all from reps_removed, surfaced here by
@@ -176,9 +174,7 @@ def collapse_duplicate_measurements(
     return out, stats
 
 
-def _collapse_by_mean(
-    dup: pd.DataFrame, cols, key: list
-) -> pd.DataFrame:
+def _collapse_by_mean(dup: pd.DataFrame, cols, key: list) -> pd.DataFrame:
     rep = dup.groupby(key, as_index=False, sort=False).first()
     npx_mean = dup.groupby(key, sort=False)[cols.npx].mean().reset_index()
     rep = rep.drop(columns=[cols.npx]).merge(npx_mean, on=key)
@@ -247,12 +243,21 @@ def build_wide_matrix(
                 f"via policy {collapse_policy!r} before pivot.",
                 stacklevel=2,
             )
+    # pivot_table drops any sample (or assay) whose remaining values are all
+    # NaN. A SampleQC == PASS participant whose only measured assay was removed
+    # by the detection filter would therefore vanish from the matrix without
+    # appearing in any stats line. Reindex over everything that reached here.
+    all_ids = pd.Index(
+        sorted(long_df[cols.research_id].dropna().unique()), name=cols.research_id
+    )
+    all_assays = pd.Index(sorted(long_df[cols.assay].dropna().unique()))
     wide = long_df.pivot_table(
         index=cols.research_id,
         columns=cols.assay,
         values=cols.npx,
         aggfunc="mean",
     )
+    wide = wide.reindex(index=all_ids, columns=all_assays)
     wide.columns.name = None
     return wide
 

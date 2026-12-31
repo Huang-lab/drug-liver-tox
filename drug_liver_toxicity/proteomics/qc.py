@@ -6,19 +6,31 @@ rather than re-normalizing (§5). Functions operate on the long-format matrix
 (one row per sample × assay, as loaded) and return ``(filtered_df, stats)`` so
 counts can be logged at every step for the §5.5 acceptance gate.
 
-Order (§5): sample QC (§5.1) → per-sample missingness flag (§5.1) → assay QC
-(§5.2) → detection filter (§5.2) → pivot to wide → missing-value handling (§5.4).
+Order (§5): collapse repeated (sample, assay) rows (§5.1) → sample QC (§5.1) →
+per-sample missingness flag (§5.1) → assay QC (§5.2) → detection filter (§5.2)
+→ below-LOD fill (§5.4) → pivot to wide → sporadic missing handling (§5.4).
+
+The collapse comes first on purpose. ``reps_removed`` is *mostly* one row per
+(sample, assay) but not entirely, and every count downstream -- detection rate,
+per-sample missingness, and therefore which assays survive §5.2 -- is computed
+over rows. Collapsing only at the pivot, as the first version did, left those
+counts measuring rows while the matrix measured samples.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from .config import ProteomicsConfig
-from .matrix import build_wide_matrix, extract_sample_metadata
+from .matrix import (
+    build_wide_matrix,
+    collapse_duplicate_measurements,
+    extract_sample_metadata,
+)
 
 
 def _valid_npx_mask(long_df: pd.DataFrame, config: ProteomicsConfig) -> pd.Series:
@@ -148,6 +160,19 @@ def detection_rate(
     detected = valid.groupby(long_df[cols.assay]).sum().astype(float)
     rate = detected / total_samples
     rate.name = "detection_rate"
+    # A rate above 1 means an assay has more valid rows than there are samples,
+    # i.e. the frame still holds repeated (sample, assay) rows. Clipping that to
+    # 1.0 silently turns an arithmetic impossibility into a plausible number and
+    # lets a near-undetected assay through the §5.2 filter. Say so instead.
+    over = rate[rate > 1.0 + 1e-9]
+    if len(over):
+        warnings.warn(
+            f"detection_rate exceeded 1.0 for {len(over)} assay(s) (max "
+            f"{float(over.max()):.3f}): the frame still contains repeated "
+            "(ResearchID, Assay) rows. Run collapse_duplicate_measurements "
+            "first, or these rates and the detection filter are wrong.",
+            stacklevel=2,
+        )
     return rate.clip(lower=0.0, upper=1.0)
 
 
@@ -173,11 +198,65 @@ def detection_filter(
     return filtered, kept_assays, stats
 
 
+def apply_below_lod(
+    long_df: pd.DataFrame,
+    config: Optional[ProteomicsConfig] = None,
+) -> pd.DataFrame:
+    """Fill missing NPX on below-LOD rows, before sporadic imputation (§5.4).
+
+    ``ProteomicsConfig.below_lod_method`` was previously declared and never
+    read, so a left-censored value fell through to the sporadic imputer and was
+    replaced by the *median of the detected samples* -- ranking an undetected
+    sample above half of the samples where the protein was actually measured.
+
+    NPX is a relative log2 unit (§3): halving the linear concentration subtracts
+    1.0, and dividing LOD by sqrt(2) subtracts 0.5. Vendor NPX values that are
+    present on a below-LOD row are preserved.
+    """
+    config = config or ProteomicsConfig()
+    cols = config.columns
+    method = config.below_lod_method
+    if method not in {"half_min", "lod_sqrt2", "keep"}:
+        raise ValueError(
+            f"Unknown below_lod_method: {method!r}; "
+            "use 'half_min', 'lod_sqrt2' or 'keep'."
+        )
+
+    df = long_df.copy()
+    if method == "lod_sqrt2" and (not cols.lod_col or cols.lod_col not in df.columns):
+        raise ValueError(
+            "below_lod_method='lod_sqrt2' requires ProteomicsColumns.lod_col to "
+            "name a column present in long_df."
+        )
+    if (
+        method == "keep"
+        or not cols.below_lod_col
+        or cols.below_lod_col not in df.columns
+    ):
+        return df
+
+    below_mask = df[cols.below_lod_col].astype("boolean").fillna(False)
+    fill_mask = below_mask & df[cols.npx].isna()
+    if not bool(fill_mask.any()):
+        return df
+
+    if method == "half_min":
+        detected_mask = ~below_mask & df[cols.npx].notna()
+        min_detected = df.loc[detected_mask].groupby(cols.assay)[cols.npx].min()
+        fill_values = df.loc[fill_mask, cols.assay].map(min_detected - 1.0)
+        df.loc[fill_mask, cols.npx] = fill_values.to_numpy(dtype=float)
+    else:  # lod_sqrt2
+        df.loc[fill_mask, cols.npx] = (
+            df.loc[fill_mask, cols.lod_col].astype(float) - 0.5
+        )
+    return df
+
+
 def handle_missing(
     wide_df: pd.DataFrame,
     config: Optional[ProteomicsConfig] = None,
 ) -> pd.DataFrame:
-    """Impute remaining NaNs in the wide matrix (§5.4).
+    """Impute remaining sporadic NaNs in the wide matrix (§5.4).
 
     ``nan_impute_method`` selects per-protein ``median``/``mean`` or ``knn``.
     This global fill is acceptable for EDA/PCA (§6); for the Q2 metric (§7.2) any
@@ -190,11 +269,20 @@ def handle_missing(
     if method == "mean":
         return wide_df.fillna(wide_df.mean(numeric_only=True))
     if method == "knn":
-        from sklearn.impute import KNNImputer
+        if wide_df.empty:
+            return wide_df.copy()
+        # KNNImputer silently drops all-NaN columns, so rewrapping its output
+        # with the original column index raised a shape ValueError. Impute the
+        # columns it can handle and leave an all-NaN assay as NaN.
+        valid_cols = [c for c in wide_df.columns if wide_df[c].notna().any()]
+        out = wide_df.copy()
+        if valid_cols:
+            from sklearn.impute import KNNImputer
 
-        imputer = KNNImputer(n_neighbors=config.knn_neighbors)
-        filled = imputer.fit_transform(wide_df)
-        return pd.DataFrame(filled, index=wide_df.index, columns=wide_df.columns)
+            n_neighbors = max(1, min(config.knn_neighbors, len(wide_df)))
+            imputer = KNNImputer(n_neighbors=n_neighbors)
+            out[valid_cols] = imputer.fit_transform(wide_df[valid_cols])
+        return out
     raise ValueError(f"Unknown nan_impute_method: {method!r}")
 
 
@@ -204,7 +292,9 @@ class QCResult:
 
     wide: pd.DataFrame  # QC'd, imputed participants × proteins matrix
     wide_raw: pd.DataFrame  # same, before missing-value imputation
-    sample_metadata: pd.DataFrame  # one row per sample (plate/well/QC/ref), §6 batch meta
+    sample_metadata: (
+        pd.DataFrame
+    )  # one row per sample (plate/well/QC/ref), §6 batch meta
     sample_missingness: pd.DataFrame  # per-sample missingness + sample_qc_fail
     detection_rate: pd.Series  # per-assay detection rate (post sample/assay QC)
     kept_assays: List[str]
@@ -226,12 +316,19 @@ def run_qc(
     config: Optional[ProteomicsConfig] = None,
     *,
     drop_flagged_samples: bool = False,
+    collapse_policy: str = "mean",
 ) -> QCResult:
     """Run the full §5 QC sequence and return a :class:`QCResult`.
 
     By default, samples above the missingness threshold are **flagged but kept**
     (``drop_flagged_samples=False``); the drop-vs-keep call is a sensitivity
     analysis (§5.1, §7.3). Set ``drop_flagged_samples=True`` to exclude them.
+
+    ``collapse_policy`` is handed to
+    :func:`~drug_liver_toxicity.proteomics.matrix.collapse_duplicate_measurements`
+    and is applied **before** any counting, so ``detection_rate``,
+    ``sample_missingness`` and the §5.2 detection filter all describe samples
+    rather than rows.
     """
     config = config or ProteomicsConfig()
     cols = config.columns
@@ -239,7 +336,25 @@ def run_qc(
     stats: Dict[str, int] = {
         "samples_initial": int(long_df[cols.research_id].nunique()),
         "assays_initial": int(long_df[cols.assay].nunique()),
+        "rows_initial": int(len(long_df)),
     }
+
+    # 5.1 collapse repeated (sample, assay) rows FIRST, so every count below is
+    # per sample rather than per row. Doing this only at the pivot made an assay
+    # measured in k analysis blocks look k-times better detected than it is.
+    long_df, c_stats = collapse_duplicate_measurements(
+        long_df, config, policy=collapse_policy
+    )
+    stats["duplicate_rows_collapsed"] = int(c_stats["duplicate_rows"])
+    stats["duplicate_groups_collapsed"] = int(c_stats["duplicate_groups"])
+    stats["rows_after_collapse"] = int(c_stats["rows_after"])
+    if c_stats["duplicate_groups"]:
+        warnings.warn(
+            f"collapsed {c_stats['duplicate_rows']} rows in "
+            f"{c_stats['duplicate_groups']} duplicate (ResearchID, Assay) groups "
+            f"via policy {collapse_policy!r} before QC counting.",
+            stacklevel=2,
+        )
 
     # 5.1 sample QC
     df, s_sample = apply_sample_qc(long_df, config)
@@ -266,9 +381,11 @@ def run_qc(
     # assay, detection rate
     det = detection_rate(df, config)
 
-    # pivot → wide, then 5.4 missing handling. build_wide_matrix also asserts the
-    # 1-sample/participant invariant on `df`.
-    wide_raw = build_wide_matrix(df, config)
+    # 5.4 below-LOD fill, then pivot → wide, then sporadic missing handling.
+    # build_wide_matrix also asserts the 1-sample/participant invariant on `df`;
+    # duplicates were already collapsed above, so it must not collapse again.
+    df = apply_below_lod(df, config)
+    wide_raw = build_wide_matrix(df, config, collapse_policy=None)
     wide = handle_missing(wide_raw, config)
 
     # Per-sample factor table for §6 batch diagnostics. Collapsed from the *QC'd*
@@ -281,6 +398,29 @@ def run_qc(
 
     stats["final_samples"] = int(wide.shape[0])
     stats["final_proteins"] = int(wide.shape[1])
+
+    # A QC sequence that removes everything exits 0 today and hands an empty
+    # matrix to §6, where it surfaces as an opaque sklearn error far from the
+    # cause. The usual cause is a configured value that does not match the file
+    # (keep_sample_types / sample_qc_pass_value / assay_qc_pass_value), which
+    # ProteomicsColumns' own docstring tells you to confirm per workspace.
+    if stats["samples_initial"] and not stats["final_samples"]:
+        warnings.warn(
+            "run_qc kept 0 of "
+            f"{stats['samples_initial']} samples. Check that the configured "
+            f"keep_sample_types={list(config.keep_sample_types)!r}, "
+            f"sample_qc_pass_value={config.sample_qc_pass_value!r} and "
+            f"assay_qc_pass_value={config.assay_qc_pass_value!r} match the "
+            f"values in this file. Counts at each filter: {stats}.",
+            stacklevel=2,
+        )
+    elif stats["assays_initial"] and not stats["final_proteins"]:
+        warnings.warn(
+            f"run_qc kept 0 of {stats['assays_initial']} assays "
+            f"(detection_rate_min={config.detection_rate_min}). "
+            f"Counts at each filter: {stats}.",
+            stacklevel=2,
+        )
 
     return QCResult(
         wide=wide,
